@@ -1,0 +1,113 @@
+import type { DisconnectReason, ReconnectPolicy } from './api.js';
+import { backoffDelay } from './backoff.js';
+
+/** What a WebSocket close code asks the client to do (protocol section 6). */
+export type CloseAction =
+  /** The session is over; do not come back. */
+  | { kind: 'final'; reason: DisconnectReason }
+  /** Reconnect with `resume` and backoff. */
+  | { kind: 'resume' }
+  /** The node drained: join afresh, no `resume`. */
+  | { kind: 'fresh' }
+  /** The token was rejected: fetch a new one and join once. */
+  | { kind: 'token' }
+  /** Wait `retryAfter`, then reconnect with backoff. */
+  | { kind: 'rateLimited' }
+  /** The region is full: slower backoff. */
+  | { kind: 'capacity' };
+
+/** Classify a close code. Unknown 4xxx codes mean "do not retry"; anything else unknown is a network fault. */
+export function classifyClose(code: number): CloseAction {
+  switch (code) {
+    case 1000:
+      // A normal close the client did not ask for: the server is done with us.
+      return { kind: 'final', reason: 'unknown' };
+    case 4000:
+      return { kind: 'final', reason: 'kicked' };
+    case 4001:
+      return { kind: 'final', reason: 'room_closed' };
+    case 4002:
+      return { kind: 'fresh' };
+    case 4003:
+      return { kind: 'final', reason: 'replaced' };
+    case 4400:
+      return { kind: 'final', reason: 'protocol_error' };
+    case 4401:
+      return { kind: 'token' };
+    case 4403:
+      return { kind: 'final', reason: 'forbidden' };
+    case 4408:
+      return { kind: 'resume' };
+    case 4429:
+      return { kind: 'rateLimited' };
+    case 4503:
+      return { kind: 'capacity' };
+    default:
+      return code >= 4000 && code <= 4999 ? { kind: 'final', reason: 'unknown' } : { kind: 'resume' };
+  }
+}
+
+/** The reason to report when the close is retryable but reconnection is disabled or impossible. */
+export function reasonWithoutRetry(action: CloseAction, code: number): DisconnectReason {
+  switch (action.kind) {
+    case 'final':
+      return action.reason;
+    case 'fresh':
+      return 'server_restart';
+    case 'token':
+      return 'unauthorized';
+    case 'rateLimited':
+      return 'rate_limited';
+    case 'capacity':
+      return 'region_at_capacity';
+    case 'resume':
+      return code === 4408 ? 'idle_timeout' : 'reconnect_failed';
+  }
+}
+
+/** {@link ReconnectPolicy} with every default filled in. */
+export interface ResolvedPolicy {
+  maxAttempts: number;
+  initialDelayMs: number;
+  maxDelayMs: number;
+}
+
+/** Apply the defaults of api.ts (10 attempts, 300 ms, 5000 ms). */
+export function resolvePolicy(policy: ReconnectPolicy | false | undefined): ResolvedPolicy | undefined {
+  if (policy === false) return undefined;
+  const pick = (v: number | undefined, d: number): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
+  const initialDelayMs = pick(policy?.initialDelayMs, 300);
+  return {
+    maxAttempts: Math.floor(pick(policy?.maxAttempts, 10)),
+    initialDelayMs,
+    maxDelayMs: Math.max(pick(policy?.maxDelayMs, 5000), initialDelayMs),
+  };
+}
+
+/** Jitter for a rejoin after a drained node closed us (`4002`): "immediately, small jitter". */
+export const FRESH_JITTER_MS = 250;
+
+/**
+ * Delay before reconnect attempt `attempt` (1-based).
+ * @param retryAfterMs - The server's `retryAfter`, with `rateLimited`.
+ */
+export function reconnectDelay(
+  action: CloseAction,
+  attempt: number,
+  policy: ResolvedPolicy,
+  retryAfterMs: number | undefined,
+  random: () => number = Math.random,
+): number {
+  switch (action.kind) {
+    case 'fresh':
+      return Math.round(random() * FRESH_JITTER_MS);
+    case 'capacity':
+      // Section 6: start at 2 s, cap 30 s.
+      return backoffDelay(attempt, Math.max(policy.initialDelayMs, 2000), Math.max(policy.maxDelayMs, 30_000), random);
+    case 'rateLimited':
+      // Never earlier than the server asked (at least 1 s), then the usual backoff on top.
+      return Math.max(retryAfterMs ?? 0, 1000) + backoffDelay(attempt, policy.initialDelayMs, policy.maxDelayMs, random);
+    default:
+      return backoffDelay(attempt, policy.initialDelayMs, policy.maxDelayMs, random);
+  }
+}
