@@ -5,8 +5,11 @@
  * Whatever a real browser does differently is answered here, by feature
  * detection where the feature can be detected and by engine version only
  * where it cannot. Nothing in this file touches SDP: the SDK never rewrites
- * what the browser produces.
+ * what the browser produces. The environment itself is read through
+ * platform.ts.
  */
+
+import { encodingParametersAvailable, userAgent } from './platform.js';
 
 /** Rendering engine, which is what decides WebRTC behaviour (not the brand). */
 export interface Engine {
@@ -32,8 +35,7 @@ export function engineOf(ua: string): Engine {
 }
 
 function currentEngine(): Engine {
-  const ua = typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
-  return engineOf(ua);
+  return engineOf(userAgent());
 }
 
 /**
@@ -55,10 +57,7 @@ function currentEngine(): Engine {
  * publication.
  */
 export function simulcastSupported(): boolean {
-  if (typeof RTCRtpSender === 'undefined' || typeof RTCPeerConnection === 'undefined') return false;
-  const sender = RTCRtpSender.prototype as Partial<RTCRtpSender> | undefined;
-  if (typeof sender?.getParameters !== 'function' || typeof sender.setParameters !== 'function') return false;
-  if (typeof (RTCPeerConnection.prototype as Partial<RTCPeerConnection> | undefined)?.addTransceiver !== 'function') return false;
+  if (!encodingParametersAvailable()) return false;
   const { name, major } = currentEngine();
   if (name === 'firefox' && major < 110) return false;
   if (name === 'webkit' && major > 0 && major < 15) return false;
@@ -106,14 +105,3 @@ export function isPlaybackBlocked(error: unknown): boolean {
   return (error as { name?: unknown } | null)?.name !== 'AbortError';
 }
 
-/**
- * Whether the page is in the background.
- *
- * `document.hidden` covers tab switches and, on mobile, leaving the browser.
- * Safari on iOS additionally fires `pagehide` without a `visibilitychange`
- * in some transitions (the tab overview, the back-forward cache), which is
- * why the room tracks that pair of events as well and ORs the two.
- */
-export function documentHidden(): boolean {
-  return typeof document !== 'undefined' && (document as Partial<Document>).hidden === true;
-}

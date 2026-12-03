@@ -1,5 +1,6 @@
 import type { CameraOptions, MicrophoneOptions, ScreenOptions } from './api.js';
 import { err, type PurpleumeErrorImpl } from './errors.js';
+import { mediaDevices } from './platform.js';
 
 /** Translate a `getUserMedia` / `getDisplayMedia` failure. */
 export function mapCaptureError(e: unknown, what: string): PurpleumeErrorImpl {
@@ -23,7 +24,7 @@ export function mapCaptureError(e: unknown, what: string): PurpleumeErrorImpl {
 }
 
 function devices(): MediaDevices {
-  const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+  const md = mediaDevices();
   if (!md || typeof md.getUserMedia !== 'function') {
     throw err('unsupported_browser', 'media capture is not available (is the page served over https?)');
   }
@@ -107,7 +108,7 @@ export async function recapture(recipe: CaptureRecipe): Promise<MediaStreamTrack
 
 /** Capture a screen, window or tab (video only; default 15 fps, content hint `detail`). */
 export async function captureScreen(options: ScreenOptions = {}): Promise<MediaStreamTrack> {
-  const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+  const md = mediaDevices();
   if (!md || typeof md.getDisplayMedia !== 'function') {
     throw err('unsupported_browser', 'screen capture is not available in this browser');
   }

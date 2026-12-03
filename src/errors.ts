@@ -29,6 +29,11 @@ const BRAND = Symbol.for('@purpleume/rtc:error');
 /** The one error class of the SDK (exported publicly as `PurpleumeError`). */
 export class PurpleumeErrorImpl extends Error {
   static override [Symbol.hasInstance](value: unknown): boolean {
+    // The prototype check first: compilers that turn classes into functions
+    // (Babel, as in React Native's Metro) test `this instanceof Class` at the
+    // top of the constructor, before the brand is set. The brand recognises
+    // errors of another copy of the SDK.
+    if (Function.prototype[Symbol.hasInstance].call(this, value)) return true;
     return typeof value === 'object' && value !== null && (value as Record<symbol, unknown>)[BRAND] === true;
   }
 

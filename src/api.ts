@@ -202,8 +202,10 @@ export declare class PurpleumeError extends Error {
    * project requires moderated video and this region cannot analyse it),
    * `"plan_resolution_limit"` (the token's `maxResolution` is above the
    * project's plan: 1080p needs Business, 2160p (4K) needs Enterprise) or `"room_resolution_mismatch"` (the
-   * room is open with another `maxResolution`). Treat unknown values as
-   * opaque.
+   * room is open with another `maxResolution`); with code `region_at_capacity`:
+   * `"home_unreachable"` (the node cannot reach the core that holds the room;
+   * the SDK has already tried its other endpoints) or `"draining"`. Treat
+   * unknown values as opaque.
    */
   readonly reason?: string;
   /**

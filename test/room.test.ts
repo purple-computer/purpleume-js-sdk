@@ -76,7 +76,7 @@ describe('connect and join', () => {
     expect(join['id']).toBe(1);
     expect(join['token']).toBe(token);
     expect(join['resume']).toBeUndefined();
-    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.0', platform: 'chrome/142' });
+    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.1', platform: 'chrome/142' });
 
     expect(room.state).toBe('connected');
     expect(room.name).toBe('standup');
@@ -203,6 +203,51 @@ describe('connect and join', () => {
     const already = new AbortController();
     already.abort();
     expect(await code(Room.connect(makeToken(), { signal: already.signal }))).toBe('aborted');
+  });
+
+  it('leaves when the signal fires after join was sent', async () => {
+    // Otherwise the server holds the session for the resume window and the others see a ghost.
+    f.server.autoJoin = false;
+    const ctrl = new AbortController();
+    const result = code(Room.connect(makeToken(), { logLevel: 'silent', signal: ctrl.signal }));
+    await flush();
+    expect(f.server.conn.of('join')).toHaveLength(1);
+    ctrl.abort();
+    expect(await result).toBe('aborted');
+    expect(f.server.conn.received.map((m) => m['type'])).toEqual(['join', 'leave']);
+    expect(f.server.conn.clientClosed).toBeDefined();
+  });
+
+  it('leaves when the signal fires while joined is on its way', async () => {
+    for (let ticks = 0; ticks < 12; ticks++) {
+      const ctrl = new AbortController();
+      let joined = false;
+      f.server.intercept = (conn, m) => {
+        if (m['type'] !== 'join') return false;
+        f.server.joined(conn, m);
+        joined = true;
+        return true;
+      };
+      const before = f.server.conns.length;
+      const pending = Room.connect(makeToken(), { logLevel: 'silent', signal: ctrl.signal }).then(
+        (room) => room,
+        (e: PurpleumeError) => e,
+      );
+      while (!joined) await Promise.resolve();
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+      ctrl.abort();
+      const result = await pending;
+      const conn = f.server.conns[before]!;
+      if (result instanceof PurpleumeError) {
+        expect(result.code).toBe('aborted');
+        expect(conn.of('leave')).toHaveLength(1);
+        expect(conn.clientClosed).toBeDefined();
+      } else {
+        // The abort came after the connect had completed: the room is the caller's.
+        expect(conn.of('leave')).toHaveLength(0);
+        await result.disconnect();
+      }
+    }
   });
 
   it('rejects with unsupported_browser without WebRTC', async () => {
@@ -1750,6 +1795,19 @@ describe('disconnect', () => {
     expect(f.server.conns).toHaveLength(1);
     // No timers left behind: nothing more is sent.
     expect(conn.of('ping')).toHaveLength(0);
+  });
+
+  it('leaves the session when it disconnects while rejoining', async () => {
+    const room = await connect();
+    f.server.autoJoin = false;
+    const before = f.server.conns.length;
+    f.server.conn.close(1006);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(f.server.conns.length).toBe(before + 1);
+    expect(f.server.conn.of('join')).toHaveLength(1);
+    await room.disconnect();
+    expect(f.server.conn.received.map((m) => m['type'])).toEqual(['join', 'leave']);
+    expect(f.server.conn.clientClosed).toBeDefined();
   });
 
   it('cancels a reconnect in progress and rejects pending operations', async () => {

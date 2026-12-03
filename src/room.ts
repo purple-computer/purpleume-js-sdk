@@ -67,7 +67,8 @@ import {
   type WireParticipant,
   type WireTrack,
 } from './protocol.js';
-import { documentHidden, simulcastSupported, simulcastTookEffect } from './quirks.js';
+import { captureStopsInBackground, clientPlatform, newPeerConnection, pageHidden, SDK_NAME, watchPage, webrtcAvailable } from './platform.js';
+import { simulcastSupported, simulcastTookEffect } from './quirks.js';
 import { SignalClosedError, SignalingConnection, type CloseInfo } from './signaling.js';
 import { lowerQuality, parseLayers, simulcastPlan } from './simulcast.js';
 import { normalizeStats, qualityOf, type StatsSample } from './stats.js';
@@ -214,12 +215,9 @@ function closeCodeForWire(code: string): number {
 }
 
 function clientInfo(): { sdk: string; version: string; platform?: string } {
-  const info: { sdk: string; version: string; platform?: string } = { sdk: 'js', version: SDK_VERSION };
-  const ua = typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
-  const m = /(Edg|OPR|Firefox|Chrome)\/(\d+)/.exec(ua);
-  const safari = /Version\/(\d+).*Safari/.exec(ua);
-  if (m) info.platform = `${(m[1] ?? '').toLowerCase()}/${m[2] ?? ''}`;
-  else if (safari) info.platform = `safari/${safari[1] ?? ''}`;
+  const info: { sdk: string; version: string; platform?: string } = { sdk: SDK_NAME, version: SDK_VERSION };
+  const platform = clientPlatform();
+  if (platform) info.platform = platform;
   return info;
 }
 
@@ -288,7 +286,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   /** Join the room named in the token. */
   static async connect(token: string, options: ConnectOptions = {}): Promise<RoomImpl> {
     const log = createLogger(options?.logLevel ?? 'warn');
-    if (typeof WebSocket === 'undefined' || typeof RTCPeerConnection === 'undefined') {
+    if (!webrtcAvailable()) {
       throw err('unsupported_browser', 'this browser lacks WebSocket or WebRTC support');
     }
     const claims = decodeToken(token);
@@ -560,7 +558,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     const aborted = new Promise<never>((_, reject) => {
       if (!abort) return;
       onAbort = () => {
-        this.connecting?.close();
+        this.connecting?.leave();
         reject(err('aborted', 'connect was aborted'));
       };
       abort.addEventListener('abort', onAbort, { once: true });
@@ -574,6 +572,11 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         attempt.catch(noop);
         try {
           const { signal, joined } = await Promise.race([attempt, aborted]);
+          if (abort?.aborted) {
+            // Aborted between `joined` and here: `connecting` was already cleared.
+            signal.leave();
+            throw err('aborted', 'connect was aborted');
+          }
           this.adopt(signal, joined, false, true);
           return;
         } catch (e) {
@@ -846,7 +849,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   // --- PeerConnection ------------------------------------------------------
 
   private createPeer(iceServers: RTCIceServer[]): void {
-    const pc = new RTCPeerConnection({
+    const pc = newPeerConnection({
       iceServers: Array.isArray(iceServers) ? iceServers : [],
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
@@ -1430,36 +1433,32 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   //   sender, so the publication, its mid and its track sid stay as they are.
 
   private pageHidden(): boolean {
-    return this.pageHid || documentHidden();
+    return this.pageHid || pageHidden();
   }
 
   /** Follow the page between foreground and background, and device changes. */
   private watchPage(): void {
     if (this.unlisten.length > 0) return;
-    const listen = (target: unknown, type: string, listener: () => void): void => {
-      const t = target as Partial<EventTarget> | null | undefined;
-      if (!t || typeof t.addEventListener !== 'function' || typeof t.removeEventListener !== 'function') return;
-      t.addEventListener(type, listener);
-      this.unlisten.push(() => t.removeEventListener?.(type, listener));
-    };
-    const doc = typeof document !== 'undefined' ? document : undefined;
-    const win = typeof window !== 'undefined' ? window : undefined;
-    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
-    listen(doc, 'visibilitychange', () => {
-      if (documentHidden()) return;
-      this.pageHid = false;
-      this.onForeground();
-    });
-    listen(win, 'pagehide', () => {
-      this.pageHid = true;
-    });
-    listen(win, 'pageshow', () => {
-      this.pageHid = false;
-      this.onForeground();
-    });
-    listen(md, 'devicechange', () => {
-      if (this._state !== 'disconnected') this.emitter.emit('devicesChanged', {});
-    });
+    this.unlisten.push(
+      ...watchPage({
+        hidden: () => {
+          this.pageHid = true;
+          // Where the system always stops these captures in the background
+          // (React Native), capture again on the return without waiting for
+          // the track to say so: it may not.
+          for (const slot of this.pubSlots) {
+            if (slot.recipe && captureStopsInBackground(slot.mediaTrack.kind)) slot.interrupted = true;
+          }
+        },
+        shown: () => {
+          this.pageHid = false;
+          this.onForeground();
+        },
+        devicesChanged: () => {
+          if (this._state !== 'disconnected') this.emitter.emit('devicesChanged', {});
+        },
+      }),
+    );
   }
 
   private onForeground(): void {
@@ -1500,6 +1499,10 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   private checkCapture(slot: PubSlot): void {
     if (!slot.recipe || slot.restarting || !this.pubSlots.includes(slot)) return;
     const track = slot.mediaTrack;
+    if (slot.interrupted && captureStopsInBackground(track.kind)) {
+      this.restartCapture(slot, true);
+      return;
+    }
     if (track.readyState === 'ended') {
       this.restartCapture(slot);
       return;
@@ -1517,27 +1520,33 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     }, MUTED_GRACE_MS);
   }
 
-  /** Capture again and swap the new track into the sender, unless that just happened. */
-  private restartCapture(slot: PubSlot): void {
+  /**
+   * Capture again and swap the new track into the sender, unless that just
+   * happened. `planned`: the return from the background on a platform that
+   * stops the capture there, which is not counted as an interruption.
+   */
+  private restartCapture(slot: PubSlot, planned = false): void {
     const recipe = slot.recipe;
     if (!recipe || slot.restarting || !this.pubSlots.includes(slot) || this._state === 'disconnected') return;
     if (slot.restartTimer !== undefined) clearTimeout(slot.restartTimer);
     slot.restartTimer = undefined;
-    const now = Date.now();
-    slot.restarts = slot.restarts.filter((at) => now - at < RESTART_WINDOW_MS);
-    if (slot.restarts.length >= RESTART_MAX) {
-      this.captureLost(slot, 'restart_failed', err('device_in_use', `capture of the ${slot.source} keeps being interrupted`));
-      return;
+    if (!planned) {
+      const now = Date.now();
+      slot.restarts = slot.restarts.filter((at) => now - at < RESTART_WINDOW_MS);
+      if (slot.restarts.length >= RESTART_MAX) {
+        this.captureLost(slot, 'restart_failed', err('device_in_use', `capture of the ${slot.source} keeps being interrupted`));
+        return;
+      }
+      const last = slot.restarts.at(-1);
+      if (last !== undefined && now - last < RESTART_MIN_INTERVAL_MS) {
+        slot.restartTimer = setTimeout(() => {
+          slot.restartTimer = undefined;
+          if (!this.pageHidden()) this.checkCapture(slot);
+        }, RESTART_MIN_INTERVAL_MS - (now - last));
+        return;
+      }
+      slot.restarts.push(now);
     }
-    const last = slot.restarts.at(-1);
-    if (last !== undefined && now - last < RESTART_MIN_INTERVAL_MS) {
-      slot.restartTimer = setTimeout(() => {
-        slot.restartTimer = undefined;
-        if (!this.pageHidden()) this.checkCapture(slot);
-      }, RESTART_MIN_INTERVAL_MS - (now - last));
-      return;
-    }
-    slot.restarts.push(now);
     slot.restarting = true;
     void this.performRestart(slot, recipe)
       .catch((e: unknown) => this.log.error('capture restart failed', e))
@@ -2382,7 +2391,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       try {
         const { signal, joined } = await this.openAndJoin(this.token, resume);
         if (stale()) {
-          signal.close();
+          signal.leave();
           return;
         }
         this.adopt(signal, joined, resume !== undefined, false);
@@ -2445,7 +2454,8 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     const signal = this.signal;
     this.signal = undefined;
     signal?.close();
-    this.connecting?.close();
+    // A rejoin in flight: the session it opens or resumes is not wanted any more.
+    this.connecting?.leave();
 
     for (const slot of this.pubSlots.splice(0)) {
       this.releaseMedia(slot);

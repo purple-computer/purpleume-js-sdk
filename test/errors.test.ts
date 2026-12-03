@@ -20,6 +20,13 @@ describe('PurpleumeError across copies of the SDK', () => {
     expect(Object.keys(mine)).toEqual(['name', 'code', 'retryable']);
     expect(Object.getOwnPropertySymbols(mine).every((s) => !Object.prototype.propertyIsEnumerable.call(mine, s))).toBe(true);
   });
+
+  it('passes the constructor check of classes compiled to functions (Babel, React Native Metro)', () => {
+    // Babel's _classCallCheck runs `this instanceof Class` on the fresh
+    // object, before the constructor has set anything on it.
+    const fresh = Object.create(PurpleumeErrorImpl.prototype) as unknown;
+    expect(fresh instanceof PurpleumeErrorImpl).toBe(true);
+  });
 });
 
 describe('error codes', () => {

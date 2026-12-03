@@ -1,4 +1,5 @@
 import { err } from './errors.js';
+import { decodeBase64Url } from './platform.js';
 
 /** The claims the client reads. Nothing is verified here: only the server can. */
 export interface TokenClaims {
@@ -10,14 +11,6 @@ export interface TokenClaims {
 
 const REGION = /^([a-z]{3}[0-9]?|global)$/;
 
-function base64UrlDecode(segment: string): string {
-  const b64 = segment.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-  const bin = atob(padded);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-}
 
 /**
  * Read the claims of a connection token.
@@ -31,7 +24,7 @@ export function decodeToken(token: unknown): TokenClaims {
   }
   let payload: unknown;
   try {
-    payload = JSON.parse(base64UrlDecode(parts[1]));
+    payload = JSON.parse(decodeBase64Url(parts[1]));
   } catch (e) {
     // The cause is a parse error about the payload, never the token itself.
     throw err('invalid_token', 'the connection token payload cannot be decoded', { cause: e });

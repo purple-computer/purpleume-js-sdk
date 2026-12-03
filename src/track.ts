@@ -8,23 +8,10 @@ import type {
   VideoQuality,
 } from './api.js';
 import type { PurpleumeErrorImpl } from './errors.js';
-import { isPlaybackBlocked } from './quirks.js';
+import { bindMedia, createTarget, paint, startPlayback, swapMedia, unbindMedia, unpaint, type Cover, type RenderTarget } from './render.js';
 import { toQuality } from './simulcast.js';
 
-/** CSS filter the SDK puts on elements of a track flagged with action `blur`. */
-export const BLUR_FILTER = 'blur(24px)';
-/**
- * CSS filter that turns an element into a black placeholder: for a track the
- * server withholds (flagged with action `block`, or not analysed while the
- * fail mode is `closed`). Without it the element would keep showing the last
- * frame that arrived.
- */
-export const PLACEHOLDER_FILTER = 'brightness(0)';
-
-/** What the SDK puts over the elements of a track. */
-export type Cover = 'none' | 'blur' | 'placeholder';
-
-const FILTERS: Record<Exclude<Cover, 'none'>, string> = { blur: BLUR_FILTER, placeholder: PLACEHOLDER_FILTER };
+export { BLUR_FILTER, PLACEHOLDER_FILTER, type Cover } from './render.js';
 
 /** What a track tells the room about its elements. */
 export interface TrackHost {
@@ -37,8 +24,8 @@ export interface TrackHost {
 /** A playable track (public `Track`). */
 export class TrackImpl {
   private readonly elements: HTMLMediaElement[] = [];
-  // The inline filter each element had before the SDK covered it.
-  private readonly savedFilter = new Map<HTMLMediaElement, string>();
+  // What each element looked like before the SDK covered it (render.ts).
+  private readonly savedFilter = new Map<RenderTarget, string>();
   private cover: Cover = 'none';
   private media: MediaStreamTrack;
 
@@ -65,28 +52,10 @@ export class TrackImpl {
   attach(): HTMLMediaElement;
   attach<T extends HTMLMediaElement>(element: T): T;
   attach(element?: HTMLMediaElement): HTMLMediaElement {
-    const el = element ?? document.createElement(this.kind === 'audio' ? 'audio' : 'video');
+    const el = element ?? createTarget(this.kind === 'audio' ? 'audio' : 'video');
     if (this.elements.includes(el)) return el;
     try {
-      el.autoplay = true;
-      // iOS Safari goes fullscreen for video without playsinline. The
-      // attribute as well as the property: older iOS only reads the attribute.
-      (el as Partial<HTMLVideoElement>).playsInline = true;
-      el.setAttribute?.('playsinline', '');
-      // A self-view must not play the local microphone back, and a muted
-      // video is what every autoplay policy lets start without a gesture.
-      if (this.local) el.muted = true;
-      // Reuse the element's stream so audio and video of one participant can
-      // share a single <video>; replace a previous track of the same kind.
-      const current = el.srcObject;
-      if (typeof MediaStream !== 'undefined' && current instanceof MediaStream) {
-        for (const t of current.getTracks()) {
-          if (t.kind === this.media.kind && t !== this.media) current.removeTrack(t);
-        }
-        if (!current.getTracks().includes(this.media)) current.addTrack(this.media);
-      } else {
-        el.srcObject = new MediaStream([this.media]);
-      }
+      bindMedia(el, this.media, this.local);
       this.elements.push(el);
       this.paint(el);
       this.notify('elementAttached', el);
@@ -102,13 +71,7 @@ export class TrackImpl {
     for (const el of targets) {
       try {
         this.unpaint(el);
-        const stream = el.srcObject;
-        if (typeof MediaStream !== 'undefined' && stream instanceof MediaStream) {
-          stream.removeTrack(this.media);
-          if (stream.getTracks().length === 0) el.srcObject = null;
-        } else {
-          el.srcObject = null;
-        }
+        unbindMedia(el, this.media);
       } catch {
         // detach never throws (api.ts).
       }
@@ -160,13 +123,7 @@ export class TrackImpl {
     this.media = next;
     for (const el of this.elements) {
       try {
-        const stream = el.srcObject;
-        if (typeof MediaStream !== 'undefined' && stream instanceof MediaStream) {
-          stream.removeTrack(old);
-          stream.addTrack(next);
-        } else {
-          el.srcObject = new MediaStream([next]);
-        }
+        swapMedia(el, old, next);
         // Safari pauses an element whose only track ended.
         this.play(el);
       } catch {
@@ -177,15 +134,8 @@ export class TrackImpl {
 
   /** Start playback and report a refusal. Autoplay may be blocked until a user gesture. */
   private play(el: HTMLMediaElement): void {
-    let playing: Promise<void> | undefined;
-    try {
-      playing = el.play?.();
-    } catch (e) {
-      playing = Promise.reject(e);
-    }
-    if (!playing || typeof playing.catch !== 'function') return;
-    playing.catch((e: unknown) => {
-      if (!this.elements.includes(el) || !isPlaybackBlocked(e)) return;
+    startPlayback(el, (e: unknown) => {
+      if (!this.elements.includes(el)) return;
       try {
         this.host?.playbackBlocked(this, el, e);
       } catch {
@@ -202,26 +152,13 @@ export class TrackImpl {
     }
   }
 
-  /** Give `el` the filter of the current cover, remembering what the page had set. */
+  /** Show the current cover on `el`. */
   private paint(el: HTMLMediaElement): void {
-    if (this.cover === 'none') {
-      this.unpaint(el);
-      return;
-    }
-    if (!el.style) return;
-    const ours = el.style.filter === BLUR_FILTER || el.style.filter === PLACEHOLDER_FILTER;
-    if (!this.savedFilter.has(el)) this.savedFilter.set(el, el.style.filter ?? '');
-    // A filter the page set while the element was covered is the page's: leave it.
-    else if (!ours) return;
-    el.style.filter = FILTERS[this.cover];
+    paint(el, this.cover, this.savedFilter);
   }
 
   private unpaint(el: HTMLMediaElement): void {
-    const saved = this.savedFilter.get(el);
-    if (saved === undefined) return;
-    this.savedFilter.delete(el);
-    // Leave a filter the page set in the meantime alone.
-    if (el.style && (el.style.filter === BLUR_FILTER || el.style.filter === PLACEHOLDER_FILTER)) el.style.filter = saved;
+    unpaint(el, this.savedFilter);
   }
 }
 

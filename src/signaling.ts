@@ -1,7 +1,7 @@
 import { err, type PurpleumeErrorImpl } from './errors.js';
 import type { Logger } from './logger.js';
 import type { ClientMessage, ErrorMessage, ServerMessage } from './protocol.js';
-import { documentHidden } from './quirks.js';
+import { pageHidden } from './platform.js';
 
 /**
  * A keepalive tick that comes this much later than scheduled was not delayed
@@ -178,7 +178,7 @@ export class SignalingConnection {
    *
    * @param hidden - Whether the page is in the background; injectable for tests.
    */
-  startKeepalive(intervalMs: number, hidden: () => boolean = documentHidden): void {
+  startKeepalive(intervalMs: number, hidden: () => boolean = pageHidden): void {
     this.stopKeepalive();
     if (!(intervalMs > 0)) return;
     const started = Date.now();
@@ -239,6 +239,17 @@ export class SignalingConnection {
     } catch {
       // Already closing or closed.
     }
+  }
+
+  /**
+   * Close and give the session up. `leave` goes out even while `joined` is
+   * still on its way: the server handles messages in order, and without it
+   * would hold the session for the resume window, visible to the others.
+   */
+  leave(): void {
+    // `join` must be the first message; before it there is no session to leave.
+    if (this.nextId > 1) this.send({ type: 'leave' });
+    this.close();
   }
 
   /** Treat the connection as dead (it may still look open) and report it through `onClose`. */
