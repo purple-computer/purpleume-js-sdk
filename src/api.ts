@@ -183,6 +183,42 @@ export type PurpleumeErrorCode =
   | 'unknown';
 
 /**
+ * Known values of {@link PurpleumeError.reason}. Other strings can arrive
+ * from a newer server; keep a default branch.
+ */
+export type PurpleumeErrorReason =
+  | 'moderation_unavailable_in_region'
+  | 'plan_resolution_limit'
+  | 'room_resolution_mismatch'
+  | 'home_unreachable'
+  | 'draining'
+  | 'token_in_use'
+  | 'kicked'
+  | 'banned'
+  | 'moderation'
+  | 'account_suspended'
+  | 'free_allowance_exhausted'
+  | (string & {});
+
+/**
+ * Known limit identifiers ({@link PurpleumeError.limit},
+ * {@link LimitExceededEvent.limit}). Other strings can arrive from a newer
+ * server; keep a default branch.
+ */
+export type LimitName =
+  | 'publish_tracks'
+  | 'subscribe_tracks'
+  | 'room_participants'
+  | 'project_participants'
+  | 'region_capacity'
+  | 'video_resolution'
+  | 'video_bitrate'
+  | 'free_allowance'
+  | 'spending_limit'
+  | 'unknown'
+  | (string & {});
+
+/**
  * The only error type the SDK throws or rejects with.
  * Branch on {@link PurpleumeError.code}; `message` is for humans and may change.
  */
@@ -204,21 +240,30 @@ export declare class PurpleumeError extends Error {
    * project's plan: 1080p needs Business, 2160p (4K) needs Enterprise) or `"room_resolution_mismatch"` (the
    * room is open with another `maxResolution`); with code `region_at_capacity`:
    * `"home_unreachable"` (the node cannot reach the core that holds the room;
-   * the SDK has already tried its other endpoints) or `"draining"`. Treat
-   * unknown values as opaque.
+   * the SDK has already tried its other endpoints), `"draining"` or
+   * `"token_in_use"` (another session holds a single-use token).
+   *
+   * On the error of a `disconnected` event it is the reason of the server's
+   * removal notice: `"kicked"`, `"banned"` or `"moderation"` (reason
+   * `kicked`, close 4000), `"account_suspended"` or
+   * `"free_allowance_exhausted"` (reason `forbidden`, close 4403). Since
+   * `0.1.0-beta.2`. Treat unknown values as opaque.
    */
-  readonly reason?: string;
+  readonly reason?: PurpleumeErrorReason;
   /**
    * Which limit was hit, when the server named it: `"publish_tracks"` /
    * `"subscribe_tracks"` (a refused publish or subscribe, code
-   * `limit_exceeded`), `"room_participants"` / `"project_participants"` (a
-   * refused {@link Room.connect}, code `limit_exceeded`), `"free_allowance"`
-   * (a refused {@link Room.connect}, code `limit_exceeded`: the account is on
-   * the Free plan and used up its free allowance for the billing period),
-   * `"region_capacity"` (code `region_at_capacity`). Absent when the server
-   * did not say. Treat unknown values as opaque.
+   * `limit_exceeded`), `"video_resolution"` / `"video_bitrate"` (a published
+   * video track above the room's class), `"room_participants"` /
+   * `"project_participants"` (a refused {@link Room.connect}, code
+   * `limit_exceeded`), `"free_allowance"` (a refused {@link Room.connect},
+   * code `limit_exceeded`: the account is on the Free plan and used up its
+   * free allowance for the billing period), `"spending_limit"` (the same, on
+   * a paid plan that reached its monthly spending limit), `"region_capacity"`
+   * (code `region_at_capacity`). Absent when the server did not say. Treat
+   * unknown values as opaque.
    */
-  readonly limit?: string;
+  readonly limit?: LimitName;
   /** Underlying error (for example the `DOMException` from `getUserMedia`), if any. */
   readonly cause?: unknown;
 }
@@ -265,7 +310,14 @@ export type DisconnectReason =
  * `initialDelayMs` up to `maxDelayMs`.
  */
 export interface ReconnectPolicy {
-  /** Attempts before giving up with `reconnect_failed`. Default `10`. */
+  /**
+   * Attempts before giving up with `reconnect_failed`. Default `10`, and
+   * when left unset the SDK goes on after the tenth attempt until a minute
+   * after the server's resume window (60 s) has ended, about two minutes
+   * from the drop in all: a longer outage then still comes back, as a new
+   * session (`reconnected` with `resumed: false`). Set it to stop after
+   * exactly that many attempts.
+   */
   maxAttempts?: number;
   /** Delay before the first attempt. Default `300`. */
   initialDelayMs?: number;
@@ -371,6 +423,22 @@ export interface ConnectOptions {
    * {@link Room.autoPrioritizeVisible} right after connecting. Default `false`.
    */
   adaptiveStream?: boolean | AdaptiveStreamOptions;
+  /**
+   * Send and receive messages ({@link Room.sendMessage}, the `message`
+   * event). Opens one more WebSocket, next to the call and independent of it.
+   * Default `false`: nothing is opened and no `message` event fires.
+   */
+  messages?: boolean;
+  /**
+   * Leave the room when the page is closed, reloaded or navigated away from
+   * (`pagehide` with `persisted` false). Default `true`: the SDK sends `leave`
+   * and closes the connection, so the others see the participant go at once.
+   * Otherwise the server keeps the participant for its resume window (about 60
+   * seconds) in case the connection comes back. A page kept in the
+   * back/forward cache (`persisted` true) stays connected either way. Set
+   * `false` only if you leave the room yourself.
+   */
+  leaveOnPageHide?: boolean;
   /** Console verbosity. Default `"warn"`. */
   logLevel?: LogLevel;
   /** Abort a pending connect. The promise rejects with code `aborted`. */
@@ -593,6 +661,32 @@ export declare class RemoteTrackPublication extends TrackPublication {
 // Participants
 // ---------------------------------------------------------------------------
 
+/**
+ * The limits of a session ({@link Room.limits}), as the server sent them.
+ * `0` means the server set no limit (except for the bitrates in an `audio`
+ * room, where video cannot be published at all).
+ */
+export interface RoomLimits {
+  /** Tracks this participant may publish at once. */
+  readonly maxPublishTracks: number;
+  /** Tracks this participant may receive at once. */
+  readonly maxSubscribeTracks: number;
+  /** Participants the room may hold. */
+  readonly maxParticipants: number;
+  /** Highest bitrate of a camera track, bits per second. */
+  readonly maxCameraBitrate: number;
+  /** Highest bitrate of a screen share, bits per second. */
+  readonly maxScreenBitrate: number;
+  /**
+   * The room's class (the token's `maxResolution`): `audio`, `720p`, `1080p`
+   * or `2160p`. In an `audio` room publishing camera or screen video fails
+   * with `forbidden`. Absent from a server that predates it.
+   */
+  readonly maxResolution?: 'audio' | '720p' | '1080p' | '2160p' | (string & {});
+  /** Largest message the server accepts on the signaling connection, bytes. */
+  readonly maxMessageBytes: number;
+}
+
 /** What the connection token allows the local participant to do. */
 export interface ParticipantPermissions {
   /** May publish tracks. */
@@ -601,6 +695,11 @@ export interface ParticipantPermissions {
   readonly canSubscribe: boolean;
   /** Sources that may be published. */
   readonly sources: readonly TrackSource[];
+  /**
+   * May send messages ({@link Room.sendMessage}): the server offered messages
+   * for this session and the token does not forbid sending.
+   */
+  readonly canSendMessages: boolean;
 }
 
 /** Someone in the room. Use `isLocal` to tell {@link LocalParticipant} from {@link RemoteParticipant}. */
@@ -710,8 +809,10 @@ export declare class LocalParticipant extends Participant {
   /**
    * Stop publishing one publication, or every publication with the given
    * source. Tracks the SDK captured are stopped. No-op when nothing matches.
+   * Works while `reconnecting` too: the media stops at once and the server
+   * learns of it on the new connection.
    *
-   * @throws {@link PurpleumeError} `not_connected`.
+   * @throws {@link PurpleumeError} `not_connected` while connecting or after disconnecting.
    */
   unpublish(target: LocalTrackPublication | TrackSource): Promise<void>;
 
@@ -719,8 +820,10 @@ export declare class LocalParticipant extends Participant {
    * Mute or unmute one publication, or every publication with the given
    * source. A muted track stays published but sends no media, and the camera
    * or microphone indicator stays on. No-op when nothing matches.
+   * Works while `reconnecting` too: no media leaves from then on, `trackMuted`
+   * fires, and the server is told on the new connection.
    *
-   * @throws {@link PurpleumeError} `not_connected`.
+   * @throws {@link PurpleumeError} `not_connected` while connecting or after disconnecting.
    */
   setMuted(target: LocalTrackPublication | TrackSource, muted: boolean): Promise<void>;
 }
@@ -729,9 +832,50 @@ export declare class LocalParticipant extends Participant {
 // Events
 // ---------------------------------------------------------------------------
 
-/** Payload of `participantJoined` and `participantLeft`. */
+/** Payload of `participantJoined`. */
 export interface ParticipantEvent {
   readonly participant: RemoteParticipant;
+}
+
+/**
+ * Why a remote participant left (`participantLeft.reason`).
+ *
+ * - `left`: they disconnected themselves.
+ * - `kicked` / `banned`: removed through the REST API.
+ * - `moderation`: removed by a moderation `disconnect` action.
+ * - `replaced`: the same identity joined again elsewhere.
+ * - `timeout`: their connection was lost and not resumed in time.
+ * - `account_suspended`: the project's account was suspended.
+ * - `server_restart`: their node restarted.
+ * - `reconnect`: set by the SDK, not the server. This client reconnected and
+ *   the participant was not in the room any more: they left while the
+ *   connection was down, or they are away for a moment (after a server
+ *   restart everyone joins again) and a `participantJoined` for the same
+ *   identity may follow.
+ *
+ * Other strings can arrive from a newer server; keep a default branch.
+ */
+export type ParticipantLeftReason =
+  | 'left'
+  | 'kicked'
+  | 'banned'
+  | 'moderation'
+  | 'replaced'
+  | 'timeout'
+  | 'account_suspended'
+  | 'server_restart'
+  | 'reconnect'
+  | (string & {});
+
+/** Payload of `participantLeft`. */
+export interface ParticipantLeftEvent {
+  readonly participant: RemoteParticipant;
+  /**
+   * The server's reason, or `reconnect` when the SDK found out on a reconnect
+   * that the participant had gone. Absent when the server named none. Since
+   * `0.1.0-beta.2`.
+   */
+  readonly reason?: ParticipantLeftReason;
 }
 
 /** Payload of `trackPublished` and `trackUnpublished`. Fires for local and remote publications. */
@@ -776,6 +920,11 @@ export interface ModerationEvent {
   readonly category: ModerationCategory;
   /** Action configured for the category. */
   readonly action: ModerationAction;
+  /**
+   * Id of the moderation incident, when the server recorded one: the same
+   * id the REST API and webhooks use. Since `0.1.0-beta.2`.
+   */
+  readonly incidentId?: string;
 }
 
 /**
@@ -909,9 +1058,56 @@ export interface LimitExceededEvent {
    * `"subscribe_tracks"` today. When the server names none: the limit the
    * refused operation is subject to, or `"unknown"`. Treat unknown values as opaque.
    */
-  readonly limit: string;
+  readonly limit: LimitName;
   /** Human-readable explanation. */
   readonly message: string;
+}
+
+/**
+ * State of the messages of a room.
+ *
+ * - `off`: not asked for ({@link ConnectOptions.messages}), or the room ended.
+ * - `connecting`: being connected, for the first time or again. Messages that
+ *   others send meanwhile do not reach this participant.
+ * - `open`: messages are sent and received.
+ * - `unavailable`: the server offers no messages for this session.
+ */
+export type MessagesState = 'off' | 'connecting' | 'open' | 'unavailable';
+
+/** Options of {@link Room.sendMessage}. */
+export interface SendMessageOptions {
+  /** Tells kinds of messages apart, for example `"chat"`. 1 to 64 letters, digits or `_ . : -`. */
+  topic?: string;
+  /** Identities to send to, up to 16. Default: everyone else in the room. */
+  to?: string | readonly string[];
+}
+
+/** Result of {@link Room.sendMessage}. */
+export interface SentMessage {
+  /** How many participants the server queued the message for: those with messages open. It does not say that they read it. */
+  readonly recipients: number;
+}
+
+/** Payload of `message`. */
+export interface RoomMessageEvent {
+  /** The text as it was sent. */
+  readonly payload: string;
+  readonly topic?: string;
+  /** Who sent it, as the server knows them. Absent: your server sent it through the REST API. */
+  readonly from?: { readonly sid: string; readonly identity: string };
+  /** The sender, while they are in the room. */
+  readonly participant?: RemoteParticipant;
+  /** When the server accepted it, milliseconds since the Unix epoch. */
+  readonly sentAt: number;
+}
+
+/**
+ * Payload of `messagesState`. A change from `connecting` to `open` after the
+ * first one means that messages may have been missed in between. The first
+ * state is set before `connect` resolves: read {@link Room.messagesState} then.
+ */
+export interface MessagesStateEvent {
+  readonly state: MessagesState;
 }
 
 /** Event names and their payloads. */
@@ -919,7 +1115,7 @@ export interface RoomEventMap {
   /** A remote participant joined. Not fired for participants already present at connect. */
   participantJoined: ParticipantEvent;
   /** A remote participant left. Their tracks were unpublished first. */
-  participantLeft: ParticipantEvent;
+  participantLeft: ParticipantLeftEvent;
   /** A publication appeared. */
   trackPublished: TrackPublicationEvent;
   /** A publication went away. */
@@ -964,6 +1160,10 @@ export interface RoomEventMap {
   rateLimited: RateLimitedEvent;
   /** A plan or project limit was hit. */
   limitExceeded: LimitExceededEvent;
+  /** A message arrived ({@link ConnectOptions.messages}). */
+  message: RoomMessageEvent;
+  /** The messages were connected, or lost their connection. The call is not affected. */
+  messagesState: MessagesStateEvent;
 }
 
 /** Name of a room event. */
@@ -1159,6 +1359,13 @@ export declare class Room {
   readonly moderationStatus: ModerationStatusEvent;
   /** Attached elements the browser refused to play and that are still not playing. See {@link Room.resumePlayback}. */
   readonly playbackBlockedElements: readonly HTMLMediaElement[];
+  /** Whether messages can be sent and received right now. */
+  readonly messagesState: MessagesState;
+  /**
+   * The session's limits as the server sent them. `undefined` before the room
+   * is joined; updated on every reconnect. Since `0.1.0-beta.2`.
+   */
+  readonly limits: RoomLimits | undefined;
 
   /** Add a listener. Adding the same listener twice for one event is a no-op. Returns the room for chaining. */
   on<E extends RoomEventName>(event: E, listener: RoomEventListener<E>): this;
@@ -1199,6 +1406,23 @@ export declare class Room {
    * its requests. Does nothing in a browser without `IntersectionObserver`.
    */
   autoPrioritizeVisible(options?: AdaptiveStreamOptions): () => void;
+
+  /**
+   * Send a text message to the others in the room who have messages on
+   * ({@link ConnectOptions.messages}). Messages are not stored: whoever is
+   * not connected at the moment does not get them. Put JSON into `payload`
+   * for anything richer than text.
+   *
+   * Resolves when the server has accepted the message. After `timeout` and
+   * `connection_failed` it may have been delivered all the same.
+   *
+   * @param payload - 1 to 4096 bytes of UTF-8.
+   * @throws {@link PurpleumeError} `not_connected` (see
+   * {@link Room.messagesState}), `invalid_request`, `forbidden` (the token
+   * does not allow it), `not_found` (none of `to` is in the room),
+   * `rate_limited`, `timeout`, `connection_failed`.
+   */
+  sendMessage(payload: string, options?: SendMessageOptions): Promise<SentMessage>;
 
   /**
    * Leave the room: stops tracks the SDK captured, detaches all tracks, and

@@ -213,6 +213,39 @@ describe('background and foreground', () => {
     expect(lp.getPublication('microphone')).toBe(mic);
   });
 
+  it('leaves the room when the page is discarded (pagehide, not persisted): leave, then close 1000', async () => {
+    const room = await connect();
+    const seen = record(room, 'disconnected');
+    const conn = f.server.conn;
+    f.win.dispatch('pagehide', { persisted: false });
+    await flush();
+    expect(conn.of('leave')).toHaveLength(1);
+    expect(conn.clientClosed).toBe(1000);
+    expect(room.state).toBe('disconnected');
+    expect(names(seen)).toEqual(['disconnected']);
+  });
+
+  it('stays connected when the page goes into the back/forward cache (persisted) or without an event', async () => {
+    const room = await connect();
+    const conn = f.server.conn;
+    f.win.dispatch('pagehide', { persisted: true });
+    f.win.dispatch('pagehide');
+    await flush();
+    expect(conn.of('leave')).toHaveLength(0);
+    expect(conn.clientClosed).toBeUndefined();
+    expect(room.state).toBe('connected');
+    f.win.dispatch('pageshow');
+  });
+
+  it('with leaveOnPageHide: false, a discarded page does not leave', async () => {
+    const room = await connect({ leaveOnPageHide: false });
+    const conn = f.server.conn;
+    f.win.dispatch('pagehide', { persisted: false });
+    await flush();
+    expect(conn.of('leave')).toHaveLength(0);
+    expect(room.state).toBe('connected');
+  });
+
   it('keeps a muted publication muted across the restart and follows pagehide / pageshow', async () => {
     const room = await connect();
     const mic = await room.localParticipant.publishMicrophone();
@@ -583,19 +616,38 @@ describe('liveness with throttled timers', () => {
     expect(conn.clientClosed).toBeUndefined();
   });
 
-  it('keeps the reconnect defaults: 300 ms, 5 s, 10 attempts', async () => {
+  it('keeps the reconnect defaults: 300 ms, 5 s, at least 10 attempts and on until a minute past the resume window', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(1);
     const room = await connect();
+    const seen = record(room, 'reconnecting', 'disconnected');
+    f.server.refuse = 1000;
+    const t0 = Date.now();
+    let endedAt = 0;
+    room.on('disconnected', () => (endedAt = Date.now()));
+    f.server.conn.close(1006);
+    await flush();
+    await vi.advanceTimersByTimeAsync(200_000);
+    await flush();
+    const delays = seen.filter(([n]) => n === 'reconnecting').map(([, e]) => e['delayMs'] as number);
+    expect(delays.length).toBeGreaterThan(10);
+    expect(delays[0]).toBe(300);
+    expect(Math.max(...delays)).toBe(5000);
+    expect(seen.at(-1)![1]['reason']).toBe('reconnect_failed');
+    // Not before the resume window (60 s) plus a minute, and not long after.
+    expect(endedAt - t0).toBeGreaterThanOrEqual(120_000);
+    expect(endedAt - t0).toBeLessThan(130_000);
+  });
+
+  it('with maxAttempts set, stops after exactly that many attempts', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(1);
+    const room = await connect({ reconnect: { maxAttempts: 10 } });
     const seen = record(room, 'reconnecting', 'disconnected');
     f.server.refuse = 100;
     f.server.conn.close(1006);
     await flush();
     await vi.advanceTimersByTimeAsync(120_000);
     await flush();
-    const delays = seen.filter(([n]) => n === 'reconnecting').map(([, e]) => e['delayMs'] as number);
-    expect(delays).toHaveLength(10);
-    expect(delays[0]).toBe(300);
-    expect(Math.max(...delays)).toBe(5000);
+    expect(seen.filter(([n]) => n === 'reconnecting')).toHaveLength(10);
     expect(seen.at(-1)![1]['reason']).toBe('reconnect_failed');
   });
 });

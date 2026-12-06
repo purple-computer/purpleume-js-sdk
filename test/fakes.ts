@@ -112,6 +112,8 @@ export class FakeServer {
   /** `participant.tracks` of a resumed `joined`. `undefined`: a server that predates the member. */
   ownTracks: Msg[] | undefined;
   grants: Msg = { publish: true, subscribe: true, sources: ['camera', 'microphone', 'screen'] };
+  /** `joined.limits.maxResolution`; `undefined`: a server that does not send it. */
+  maxResolution: string | undefined;
   moderation: Msg = { enabled: true, available: true, failMode: 'open' };
   iceServers: Msg[] = ICE_SERVERS;
   pingIntervalMs = 10_000;
@@ -192,6 +194,7 @@ export class FakeServer {
         maxCameraBitrate: 1_500_000,
         maxScreenBitrate: 2_500_000,
         maxMessageBytes: 65_536,
+        ...(this.maxResolution !== undefined ? { maxResolution: this.maxResolution } : {}),
       },
       resumeToken: `rt_resume_token_${++this.resumeTokens}`,
       resumeWindowMs: 60_000,
@@ -234,20 +237,21 @@ let trackIds = 0;
 
 /** A minimal event target for `document`, `window` and `navigator.mediaDevices`. */
 export class FakeEvents {
-  private readonly listeners = new Map<string, Set<() => void>>();
+  private readonly listeners = new Map<string, Set<(ev?: unknown) => void>>();
 
-  addEventListener(type: string, fn: () => void): void {
+  addEventListener(type: string, fn: (ev?: unknown) => void): void {
     let set = this.listeners.get(type);
     if (!set) this.listeners.set(type, (set = new Set()));
     set.add(fn);
   }
 
-  removeEventListener(type: string, fn: () => void): void {
+  removeEventListener(type: string, fn: (ev?: unknown) => void): void {
     this.listeners.get(type)?.delete(fn);
   }
 
-  dispatch(type: string): void {
-    for (const fn of [...(this.listeners.get(type) ?? [])]) fn();
+  /** Fire `type`; `event` is what the listeners get (for `pagehide`: `{ persisted }`). */
+  dispatch(type: string, event?: object): void {
+    for (const fn of [...(this.listeners.get(type) ?? [])]) fn(event);
   }
 
   /** Listeners currently registered, over all event types. */
@@ -713,7 +717,7 @@ function b64url(s: string): string {
 
 /** A connection token with the given claims (the signature is not checked by clients). */
 export function makeToken(claims: Msg = {}): string {
-  const header = { alg: 'HS256', typ: 'JWT', kid: 'key_01JCM4T8Z2Q0V7N3K5R9XB6DYE' };
+  const header = { alg: 'EdDSA', typ: 'JWT', kid: 'key_01JCM4T8Z2Q0V7N3K5R9XB6DYE' };
   const payload = { iss: header.kid, aud: 'rtc', sub: 'user-42', room: 'standup', region: 'sjc', exp: 4_000_000_000, ...claims };
   for (const k of Object.keys(payload)) if ((payload as Msg)[k] === undefined) delete (payload as Msg)[k];
   return `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(payload))}.c2lnbmF0dXJlLW5vdC1jaGVja2Vk`;

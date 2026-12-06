@@ -41,6 +41,8 @@ export interface WireGrants {
   publish: boolean;
   subscribe: boolean;
   sources: TrackSource[];
+  /** Present together with `joined.data`. */
+  message?: boolean;
 }
 
 export interface WireLimits {
@@ -79,6 +81,8 @@ export interface JoinedMessage {
   resumeWindowMs: number;
   pingIntervalMs: number;
   moderation: { enabled: boolean; available: boolean; failMode: string; processedIn?: string; unmoderatedReason?: string };
+  /** Offer of a message connection (docs/data.md). Absent: not available. */
+  data?: { ticket: string; maxPayloadBytes: number };
 }
 
 export interface AnswerMessage {

@@ -136,6 +136,15 @@ function coreUsable(status: string): boolean {
  * A response without `cores` (an older server) leaves out step 2. Only an
  * abort of `options.signal` interrupts it (the result is then the region's URL).
  */
+/**
+ * The entry of `region` in the region list. `sjc` is the old name of `global`
+ * (a room joined with either is the same room): a list without an `sjc` entry
+ * gives the one of `global`.
+ */
+function findRegion(regions: RegionInfo[], region: string): RegionInfo | undefined {
+  return regions.find((r) => r.id === region) ?? (region === 'sjc' ? regions.find((r) => r.id === 'global') : undefined);
+}
+
 export async function chooseEndpoint(region: string, options: ChooseOptions): Promise<Endpoint[]> {
   const apiUrl = (options.apiUrl ?? DEFAULT_API_URL).replace(/\/+$/, '');
   const exclude = options.exclude ?? [];
@@ -164,7 +173,7 @@ export async function chooseEndpoint(region: string, options: ChooseOptions): Pr
     } catch {
       return fallback;
     }
-    const info = regions.find((r) => r.id === region);
+    const info = findRegion(regions, region);
     if (!info) return fallback;
 
     const home: Endpoint = { url: wsUrl(info.rtcUrl) ?? options.homeUrl, via: 'home' };

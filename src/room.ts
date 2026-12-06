@@ -10,8 +10,10 @@ import type {
   ModerationCategory,
   ModerationFailMode,
   ModerationStatusEvent,
+  MessagesState,
   TrackModerationStatusEvent,
   ParticipantPermissions,
+  RoomLimits,
   PublishTrackOptions,
   RegionId,
   RoomEventListener,
@@ -20,6 +22,8 @@ import type {
   RoomState,
   RoomStats,
   ScreenOptions,
+  SendMessageOptions,
+  SentMessage,
   TrackEndedReason,
   TrackKind,
   TrackLayer,
@@ -41,15 +45,19 @@ import {
   microphoneConstraints,
   recapture,
   screenBitrate,
+  screenScaleDown,
+  screenShareSize,
   trackSize,
   type CaptureRecipe,
 } from './media.js';
+import { MessageConnection } from './messages.js';
 import { Negotiator } from './negotiator.js';
 import { LocalParticipantImpl, RemoteParticipantImpl, type PublishHost } from './participant.js';
 import {
   classifyClose,
   reasonWithoutRetry,
   reconnectDelay,
+  reconnectExhausted,
   resolvePolicy,
   type CloseAction,
   type ResolvedPolicy,
@@ -176,8 +184,24 @@ interface Kept {
  */
 function nodeUnavailable(f: JoinFailure): boolean {
   const c = f.closeCode;
+  // `token_in_use` (4503): the session of this token is still connected
+  // through another endpoint. Every node would say the same until it is gone.
+  if (tokenInUse(f)) return false;
   return c === undefined || c === 1001 || c === 1006 || c === 1011 || c === 1012 || c === 1013 || c === 4002 || c === 4503;
 }
+
+/** `region_at_capacity` with reason `token_in_use` (protocol section 5.3): wait `retryAfter`, on the same node. */
+function tokenInUse(f: JoinFailure): boolean {
+  return f.closeCode === 4503 && f.error.reason === 'token_in_use';
+}
+
+/** How often a first connect waits out `token_in_use` before it gives up. */
+const TOKEN_IN_USE_RETRIES = 3;
+/** `retryAfter` of `token_in_use` when the server sends none (it says 5 s). */
+const TOKEN_IN_USE_WAIT_MS = 5_000;
+
+/** Consecutive unreachable or unavailable attempts on the same node before a reconnect chooses another one. */
+const MOVE_AFTER_FAILURES = 3;
 
 class JoinFailure {
   constructor(
@@ -187,6 +211,13 @@ class JoinFailure {
     readonly retryAfterMs?: number,
   ) {}
 }
+
+/**
+ * `participantLeft.reason` for a participant the SDK found gone when it
+ * reconnected: it left during the gap, or is away for a moment (a server
+ * restart moves everyone) and joins again.
+ */
+const LEFT_DURING_RECONNECT = 'reconnect';
 
 /** Thrown inside an offer cycle whose connection was replaced underneath it. */
 const STALE = err('aborted', 'negotiation was superseded');
@@ -238,6 +269,8 @@ function permissionsOf(j: JoinedMessage): ParticipantPermissions {
     canPublish: g.publish !== false,
     canSubscribe: g.subscribe !== false,
     sources: Array.isArray(g.sources) ? g.sources.filter((s) => SOURCES.includes(s)) : SOURCES.slice(),
+    // Only a session the server offered messages to may send them (as the Go and Python SDKs).
+    canSendMessages: !!j.data && g.message !== false,
   };
 }
 
@@ -328,6 +361,8 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   private readonly participants = new Map<string, RemoteParticipantImpl>();
   private readonly bySid = new Map<string, RemoteParticipantImpl>();
   private readonly emitter: Emitter<RoomEventMap>;
+  /** Only with `messages: true`; see messages.ts. */
+  private readonly messages: MessageConnection | undefined;
 
   private readonly autoSubscribe: boolean;
   private readonly autoBlur: boolean;
@@ -347,7 +382,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   private readonly negotiator: Negotiator;
   private resumeToken = '';
   private resumeWindowMs = 60_000;
-  private limits: WireLimits = {
+  private wireLimits: WireLimits = {
     maxPublishTracks: 0,
     maxSubscribeTracks: 0,
     maxParticipants: 0,
@@ -355,6 +390,8 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     maxScreenBitrate: 0,
     maxMessageBytes: 65_536,
   };
+  /** The limits the last `joined` carried, as the public {@link RoomImpl.limits} returns them. */
+  private _limits: RoomLimits | undefined;
 
   private readonly pubSlots: PubSlot[] = [];
   private readonly subSlots = new Map<string, SubSlot>();
@@ -423,6 +460,16 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     this.getToken = typeof options.getToken === 'function' ? options.getToken : undefined;
     this.rtcUrl = options.rtcUrl;
     this.emitter = new Emitter<RoomEventMap>(log);
+    if (options.messages === true) {
+      this.messages = new MessageConnection(log, {
+        message: (m) => {
+          const participant = m.from ? this.bySid.get(m.from.sid) : undefined;
+          this.emitter.emit('message', participant ? { ...m, participant } : m);
+        },
+        state: (state) => this.emitter.emit('messagesState', { state }),
+        hidden: () => this.pageHidden(),
+      });
+    }
     this.negotiator = new Negotiator(
       (iceRestart) => this.performOffer(iceRestart),
       () => this._state === 'connected' && !!this.pc && !!this.signal?.isOpen,
@@ -477,6 +524,19 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
 
   get playbackBlockedElements(): readonly HTMLMediaElement[] {
     return [...this.blocked.keys()];
+  }
+
+  get messagesState(): MessagesState {
+    return this.messages?.state ?? 'off';
+  }
+
+  get limits(): RoomLimits | undefined {
+    return this._limits;
+  }
+
+  async sendMessage(payload: string, options?: SendMessageOptions): Promise<SentMessage> {
+    if (!this.messages) throw err('not_connected', 'connect with { messages: true } to use messages', { retryable: false });
+    return this.messages.send(payload, options);
   }
 
   async resumePlayback(): Promise<void> {
@@ -565,7 +625,8 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     });
     aborted.catch(noop);
     try {
-      for (let i = 0; ; i++) {
+      let inUse = 0;
+      for (let i = 0; ; ) {
         const endpoint = this.endpoints[i]!;
         this.setEndpoint(endpoint);
         const attempt = this.openAndJoin(this.token, undefined);
@@ -580,9 +641,20 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
           this.adopt(signal, joined, false, true);
           return;
         } catch (e) {
+          if (abort?.aborted || !(e instanceof JoinFailure)) throw e;
+          // The token's earlier session is still connected: another node would
+          // refuse it too. Wait as the server asks, and try the same node again.
+          if (tokenInUse(e) && this.policy && inUse < TOKEN_IN_USE_RETRIES) {
+            inUse++;
+            const waitMs = e.retryAfterMs !== undefined && e.retryAfterMs > 0 ? e.retryAfterMs : TOKEN_IN_USE_WAIT_MS;
+            this.log.info(`the token is still in use, trying again in ${waitMs} ms`);
+            await Promise.race([sleep(waitMs), aborted]);
+            continue;
+          }
           // Before `joined`, an unreachable or unavailable node is passed over for the next one.
-          if (abort?.aborted || !(e instanceof JoinFailure) || !nodeUnavailable(e) || i + 1 >= this.endpoints.length) throw e;
+          if (!nodeUnavailable(e) || i + 1 >= this.endpoints.length) throw e;
           this.log.info(`${endpoint.url} is unavailable, trying the next endpoint`, e.error);
+          i++;
         }
       }
     } catch (e) {
@@ -655,7 +727,10 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     this.signal = signal;
     this.resumeToken = typeof joined.resumeToken === 'string' ? joined.resumeToken : '';
     if (typeof joined.resumeWindowMs === 'number') this.resumeWindowMs = joined.resumeWindowMs;
-    if (joined.limits) this.limits = { ...this.limits, ...joined.limits };
+    if (joined.limits) {
+      this.wireLimits = { ...this.wireLimits, ...joined.limits };
+      this._limits = Object.freeze({ ...joined.limits });
+    }
     this.pendingMutes.clear();
     this.pendingQuality.clear();
     signal.onClose = (info) => this.handleSignalClose(signal, info);
@@ -674,6 +749,13 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     this._state = 'connected';
     if (resumed) this.applyResumed(joined);
     else this.applyFresh(joined);
+    // A listener of an event fired above (participantLeft, trackUnpublished,
+    // ...) may have disconnected the room. Nothing more may start then: no
+    // PeerConnection, no timer, no `reconnected` after `disconnected`.
+    if (this.ended()) {
+      this.closePeer();
+      return;
+    }
     this.settleAvailability('own');
     this.startMonitor();
     if (initial) {
@@ -691,6 +773,26 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     // subscriptions are paused) is delivered here, onto the reconciled state
     // and after `reconnected`.
     if (this.signal === signal) signal.onMessage = (m) => this.handleMessage(signal, m);
+    this.updateMessages(joined);
+  }
+
+  /**
+   * The room has ended. A method, not a comparison of `_state`, so that the
+   * compiler does not take a state set earlier in the same function as
+   * still true after an event was fired.
+   */
+  private ended(): boolean {
+    return this._state === 'disconnected';
+  }
+
+  /** Nothing that goes wrong with the messages may reach the call. */
+  private updateMessages(joined: JoinedMessage): void {
+    if (!this.messages || this._state === 'disconnected') return;
+    try {
+      this.messages.update(this.url, joined.participant.sid, joined.data);
+    } catch (e) {
+      this.log.error('messages could not be connected', e);
+    }
   }
 
   /**
@@ -737,9 +839,11 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     }
     const incoming = new Set(joined.participants.map((w) => w.identity));
     for (const p of [...this.participants.values()]) {
-      if (!incoming.has(p.identity)) this.removeParticipant(p, false);
+      if (!incoming.has(p.identity)) this.removeParticipant(p, false, LEFT_DURING_RECONNECT);
     }
     this.bySid.clear();
+    // Disconnected by a listener of the events above: no new PeerConnection.
+    if (this.ended()) return;
 
     this.closePeer();
     this.createPeer(joined.iceServers);
@@ -771,7 +875,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         this.addPublication(existing, t, kept?.subscribed ?? this.autoSubscribe, kept);
       }
     }
-    if (this.pubSlots.length > 0) void this.negotiator.request();
+    if (this.pubSlots.length > 0) this.negotiator.request().catch(noop);
     this.negotiator.kick();
   }
 
@@ -795,8 +899,9 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
 
     const incoming = new Set(joined.participants.map((w) => w.sid));
     for (const p of [...this.participants.values()]) {
-      if (!incoming.has(p.sid)) this.removeParticipant(p, true);
+      if (!incoming.has(p.sid)) this.removeParticipant(p, true, LEFT_DURING_RECONNECT);
     }
+    if (this.ended()) return;
     for (const w of joined.participants) {
       if (typeof w?.sid !== 'string' || typeof w.identity !== 'string') continue;
       const p = this.bySid.get(w.sid);
@@ -843,7 +948,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     // The offer that was in flight when the socket dropped is abandoned;
     // performOffer rolls it back before creating the ICE-restart offer.
     this.negotiator.reset();
-    void this.negotiator.request({ iceRestart: true });
+    this.negotiator.request({ iceRestart: true }).catch(noop);
   }
 
   // --- PeerConnection ------------------------------------------------------
@@ -869,13 +974,13 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       this.iceTimer = undefined;
       if (state === 'failed') {
         this.setQuality('lost');
-        void this.negotiator.request({ iceRestart: true });
+        this.negotiator.request({ iceRestart: true }).catch(noop);
       } else if (state === 'disconnected') {
         this.iceTimer = setTimeout(() => {
           this.iceTimer = undefined;
           if (this.pc !== pc || pc.iceConnectionState !== 'disconnected') return;
           this.setQuality('lost');
-          void this.negotiator.request({ iceRestart: true });
+          this.negotiator.request({ iceRestart: true }).catch(noop);
         }, ICE_DISCONNECTED_GRACE_MS);
       }
     };
@@ -935,7 +1040,14 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     const plan =
       spec.simulcast && spec.source === 'camera' && kind === 'video' && simulcastSupported() ? simulcastPlan(width, height, total) : undefined;
     const rids = plan ? plan.encodings.map((e) => e.rid).join(',') : undefined;
-    const single: RTCRtpEncodingParameters[] = maxBitrate !== undefined ? [{ maxBitrate }] : [];
+    // The server does not forward a screen share larger than the room's class
+    // allows for screens (O3 KU7): the encoder sends it scaled down, keeping
+    // its proportions. A reused single-encoding video transceiver is set back to 1.
+    const scale = spec.source === 'screen' && kind === 'video' ? screenScaleDown(width, height, this.wireLimits.maxResolution) : undefined;
+    const single: RTCRtpEncodingParameters[] =
+      maxBitrate !== undefined || scale !== undefined
+        ? [{ ...(maxBitrate !== undefined ? { maxBitrate } : {}), ...(scale !== undefined ? { scaleResolutionDownBy: scale } : {}) }]
+        : [];
 
     // A mid keeps its set of encodings for life (another set would make it a
     // different track): reuse like for like only.
@@ -946,7 +1058,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     if (idle) {
       idle.direction = 'sendonly';
       idle.sender.replaceTrack(track).catch((e: unknown) => this.log.warn('replaceTrack failed', e));
-      this.capEncodings(idle, plan?.encodings ?? single);
+      this.capEncodings(idle, plan?.encodings ?? (kind === 'video' ? [{ ...single[0], scaleResolutionDownBy: scale ?? 1 }] : single));
       return { transceiver: idle, layers: plan?.layers };
     }
 
@@ -964,7 +1076,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     return { transceiver, layers: plan.layers };
   }
 
-  /** Set `maxBitrate` on the encodings of a sender, matched by rid where there is one, by position otherwise. */
+  /** Set `maxBitrate` (and `scaleResolutionDownBy`) on the encodings of a sender, matched by rid where there is one, by position otherwise. */
   private capEncodings(transceiver: RTCRtpTransceiver, wanted: readonly RTCRtpEncodingParameters[]): void {
     if (wanted.length === 0) return;
     try {
@@ -973,9 +1085,15 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       let changed = false;
       wanted.forEach((w, n) => {
         const encoding = (w.rid !== undefined ? current.find((e) => e.rid === w.rid) : undefined) ?? current[n];
-        if (!encoding || w.maxBitrate === undefined) return;
-        encoding.maxBitrate = w.maxBitrate;
-        changed = true;
+        if (!encoding) return;
+        if (w.maxBitrate !== undefined) {
+          encoding.maxBitrate = w.maxBitrate;
+          changed = true;
+        }
+        if (w.scaleResolutionDownBy !== undefined && encoding.scaleResolutionDownBy !== w.scaleResolutionDownBy) {
+          encoding.scaleResolutionDownBy = w.scaleResolutionDownBy;
+          changed = true;
+        }
       });
       if (changed) transceiver.sender.setParameters(params).catch(noop);
     } catch {
@@ -1079,7 +1197,19 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       throw reason;
     }
     const answer = reply as unknown as AnswerMessage;
-    if (reply.type !== 'answer' || typeof answer.sdp !== 'string') throw err('internal', 'unexpected reply to offer');
+    if (reply.type !== 'answer' || typeof answer.sdp !== 'string') {
+      // As for a refusal: what this offer added fails now, instead of at its time-out.
+      const reason = err('internal', 'unexpected reply to offer');
+      this.log.warn('unexpected reply to an offer', { type: reply.type });
+      try {
+        await pc.setLocalDescription({ type: 'rollback' });
+      } catch {
+        // Nothing to roll back.
+      }
+      if (!live()) throw STALE;
+      this.failNew(pubs, subs, reason);
+      throw reason;
+    }
     try {
       await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
     } catch (e) {
@@ -1219,6 +1349,10 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     if (!perms.canPublish || !perms.sources.includes(source)) {
       throw err('forbidden', `the token does not allow publishing the ${source}`);
     }
+    // An audio room refuses every video track (the server answers `forbidden`); say so before capturing.
+    if (kind === 'video' && this.wireLimits.maxResolution === 'audio') {
+      throw err('forbidden', `this room is audio only: the ${source} cannot be published`, { retryable: false });
+    }
     if (this.pubSlots.some((s) => s.source === source && s.kind === kind)) {
       throw err('invalid_request', `a ${source} ${kind} track is already published`);
     }
@@ -1235,7 +1369,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     const track = await captureCamera(options);
     const size = trackSize(track, options.width ?? 1280, options.height ?? 720);
     return this.publishOwned(track, 'camera', {
-      maxBitrate: this.cap(options.maxBitrate, cameraBitrate(size[0], size[1]), this.limits.maxCameraBitrate),
+      maxBitrate: this.cap(options.maxBitrate, cameraBitrate(size[0], size[1]), this.wireLimits.maxCameraBitrate),
       simulcast: options.simulcast !== false,
       size,
       recipe: { device: 'camera', constraints: cameraConstraints(options) },
@@ -1257,9 +1391,11 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     this.checkPublish('screen', 'video');
     const track = await captureScreen(options);
     const size = trackSize(track, 1920, 1080);
+    // The encoder scales a screen larger than the room forwards (sendTransceiver); the default bitrate follows what is sent.
+    const sent = screenShareSize(size[0], size[1], this.wireLimits.maxResolution) ?? size;
     // Never simulcast: the server refuses it for a screen share, and text wants every bit in one sharp layer.
     return this.publishOwned(track, 'screen', {
-      maxBitrate: this.cap(options.maxBitrate, screenBitrate(size[0], size[1]), this.limits.maxScreenBitrate),
+      maxBitrate: this.cap(options.maxBitrate, screenBitrate(sent[0], sent[1]), this.wireLimits.maxScreenBitrate),
       simulcast: false,
       size,
       recipe: undefined,
@@ -1275,7 +1411,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     if ((source === 'microphone') !== (track.kind === 'audio')) {
       throw err('invalid_request', `a ${track.kind} track cannot be published as ${source}`);
     }
-    const limit = source === 'camera' ? this.limits.maxCameraBitrate : source === 'screen' ? this.limits.maxScreenBitrate : 0;
+    const limit = source === 'camera' ? this.wireLimits.maxCameraBitrate : source === 'screen' ? this.wireLimits.maxScreenBitrate : 0;
     const maxBitrate = track.kind === 'video' ? this.cap(options.maxBitrate, undefined, limit) : undefined;
     return this.startPublish(track, source, false, {
       maxBitrate,
@@ -1335,11 +1471,11 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     };
     this.pubSlots.push(slot);
     if (owned) this.watchCapture(slot);
-    void this.negotiator.request();
+    this.negotiator.request().catch(noop);
     return withTimeout(slot.deferred.promise, OPERATION_TIMEOUT_MS, 'publish', () => {
       if (!slot.publication && this.pubSlots.includes(slot)) {
         this.dropSlot(slot, err('timeout', 'publish timed out'));
-        void this.negotiator.request();
+        this.negotiator.request().catch(noop);
       }
     });
   }
@@ -1390,16 +1526,31 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         slot.deferred.reject(err('aborted', 'unpublished before the publication completed'));
       }
     }
-    if (changed && this._state !== 'disconnected') await this.negotiator.request();
+    // While reconnecting the offer waits for the new connection: a resume
+    // restarts ICE with an offer of the complete state, and a new session
+    // publishes what is left. Nothing to wait for here.
+    if (changed && this._state === 'connected') await this.negotiator.request();
+  }
+
+  /**
+   * Local changes the user must always be able to make: stopping the camera
+   * and muting. While reconnecting, media may still flow (protocol section
+   * 4.6), so they take effect locally at once and reach the server with the
+   * new connection.
+   */
+  private localChangeAllowed(): boolean {
+    return this._state === 'connected' || this._state === 'reconnecting';
   }
 
   async unpublish(target: LocalTrackPublicationImpl | TrackSource): Promise<void> {
-    if (this._state !== 'connected') throw err('not_connected', 'the room is not connected');
+    if (!this.localChangeAllowed()) throw err('not_connected', 'the room is not connected');
     await this.removeSlots(this.matching(target));
   }
 
   async setMuted(target: LocalTrackPublicationImpl | TrackSource, muted: boolean): Promise<void> {
-    if (this._state !== 'connected') throw err('not_connected', 'the room is not connected');
+    if (!this.localChangeAllowed()) throw err('not_connected', 'the room is not connected');
+    // Sent again after a resume by reconcileOwnTrack, and with the publication of a new session.
+    const send = this._state === 'connected';
     const want = muted === true;
     for (const slot of this.matching(target)) {
       if (slot.muted === want) continue;
@@ -1409,7 +1560,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       const pub = slot.publication;
       if (!pub) continue; // Sent once the publication is established.
       pub._muted = want;
-      const id = this.signal?.send({ type: 'mute', trackSid: pub.sid, muted: want });
+      const id = send ? this.signal?.send({ type: 'mute', trackSid: pub.sid, muted: want }) : undefined;
       if (id !== undefined) {
         this.pendingMutes.set(id, { slot, previous: !want });
         // `mute` has no success reply; forget old entries instead of waiting forever.
@@ -1441,8 +1592,15 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     if (this.unlisten.length > 0) return;
     this.unlisten.push(
       ...watchPage({
-        hidden: () => {
+        hidden: (unloading?: boolean) => {
           this.pageHid = true;
+          // The page is closed, reloaded or left (not kept in the back/forward
+          // cache): say `leave` so the others see us go at once, instead of
+          // after the server's resume window (60 s).
+          if (unloading === true && this.options.leaveOnPageHide !== false && this._state !== 'disconnected') {
+            void this.disconnect();
+            return;
+          }
           // Where the system always stops these captures in the background
           // (React Native), capture again on the return without waiting for
           // the track to say so: it may not.
@@ -1466,6 +1624,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     this.foregroundAt = Date.now();
     // Timers were throttled or stopped meanwhile: find out now whether the socket is still there.
     this.signal?.probe();
+    this.messages?.probe();
     for (const slot of this.pubSlots.slice()) this.checkCapture(slot);
   }
 
@@ -1641,7 +1800,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       const slot = this.subSlots.get(pub.sid);
       if (slot && !slot.established) {
         this.endSubscription(pub, err('timeout', 'subscribe timed out'));
-        void this.negotiator.request();
+        this.negotiator.request().catch(noop);
       }
     });
   }
@@ -1671,7 +1830,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       };
       this.subSlots.set(pub.sid, slot);
       pub._subscribed = true;
-      void this.negotiator.request();
+      this.negotiator.request().catch(noop);
     }
     return slot.deferred.promise;
   }
@@ -1751,7 +1910,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     const order = this.byPriority([...this.subSlots.values()])
       .flatMap((s) => (s.transceiver.mid === null ? [] : [s.transceiver.mid]))
       .join(',');
-    if (order !== this.offeredOrder) void this.negotiator.request();
+    if (order !== this.offeredOrder) this.negotiator.request().catch(noop);
   }
 
   qualityChanged(pub: RemoteTrackPublicationImpl): void {
@@ -1828,11 +1987,11 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     for (const t of w.tracks ?? []) if (isWireTrack(t)) this.addPublication(p, t, this.autoSubscribe);
   }
 
-  private removeParticipant(p: RemoteParticipantImpl, negotiate: boolean): void {
+  private removeParticipant(p: RemoteParticipantImpl, negotiate: boolean, reason?: string): void {
     this.dropPublications(p, negotiate);
     if (this.participants.get(p.identity) === p) this.participants.delete(p.identity);
     if (this.bySid.get(p.sid) === p) this.bySid.delete(p.sid);
-    this.emitter.emit('participantLeft', { participant: p });
+    this.emitter.emit('participantLeft', reason !== undefined ? { participant: p, reason } : { participant: p });
   }
 
   private dropPublications(p: RemoteParticipantImpl, negotiate: boolean): void {
@@ -1866,7 +2025,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     p._publications.delete(pub.sid);
     this.emitter.emit('trackUnpublished', { participant: p, publication: pub });
     // The server already stopped sending; the offer only frees the mid.
-    if (wasSubscribed && negotiate) void this.negotiator.request();
+    if (wasSubscribed && negotiate) this.negotiator.request().catch(noop);
   }
 
   // --- moderation ----------------------------------------------------------
@@ -2056,7 +2215,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       case 'negotiate': {
         if (this.pc && Array.isArray(m['iceServers'])) this.applyIceServers(this.pc, m['iceServers']);
         this.log.debug('server asked for an offer', { reason: m['reason'], iceRestart: m['iceRestart'] });
-        void this.negotiator.request({ iceRestart: m['iceRestart'] === true });
+        this.negotiator.request({ iceRestart: m['iceRestart'] === true }).catch(noop);
         return;
       }
       case 'participantJoined': {
@@ -2068,7 +2227,8 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       }
       case 'participantLeft': {
         const p = typeof m['participantSid'] === 'string' ? this.bySid.get(m['participantSid']) : undefined;
-        if (p) this.removeParticipant(p, true);
+        const reason = typeof m['reason'] === 'string' && m['reason'] !== '' ? m['reason'] : undefined;
+        if (p) this.removeParticipant(p, true, reason);
         return;
       }
       case 'trackPublished': {
@@ -2119,6 +2279,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
           state,
           category: m['category'] as ModerationCategory,
           action,
+          ...(typeof m['incidentId'] === 'string' && m['incidentId'] !== '' ? { incidentId: m['incidentId'] } : {}),
         });
         return;
       }
@@ -2265,18 +2426,26 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
 
   private closeError(reason: DisconnectReason, info: CloseInfo): PurpleumeErrorImpl | undefined {
     if (info.fatalError) return fromWireError(info.fatalError);
-    const text = info.kicked?.message;
+    const text = info.kicked?.message || undefined;
+    // The reason of the server's `kicked` notice: banned, moderation, free_allowance_exhausted, ...
+    const kicked = info.kicked?.reason || undefined;
     switch (reason) {
       case 'kicked':
+        // Close 4000 is kicked, banned or moderation: only the notice tells them apart.
+        if (!info.kicked) return undefined;
+        return err('forbidden', text ?? 'the server removed this participant', { retryable: false, reason: kicked });
       case 'room_closed':
       case 'replaced':
+        // With the server's notice, say why as Android and iOS do; without it the reason says enough.
+        if (!info.kicked) return undefined;
+        return err('not_connected', text ?? 'the server ended this session', { retryable: false, reason: kicked });
       case 'server_restart':
       case 'idle_timeout':
         return undefined;
       case 'unauthorized':
         return err('unauthorized', 'the connection token was rejected', { retryable: false });
       case 'forbidden':
-        return err('forbidden', text ?? 'the server refused this participant');
+        return err('forbidden', text ?? 'the server refused this participant', { retryable: false, reason: kicked });
       case 'rate_limited':
         return err('rate_limited', 'the client was rate limited');
       case 'region_at_capacity':
@@ -2290,6 +2459,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
 
   private enterReconnecting(action: CloseAction, retryAfterMs: number | undefined, immediate: boolean): void {
     this._state = 'reconnecting';
+    this.messages?.pause();
     this.stopMonitor();
     if (this.restartTimer !== undefined) clearTimeout(this.restartTimer);
     this.restartTimer = undefined;
@@ -2324,9 +2494,17 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     let nextEndpoint = 0;
     let tokenRetried = false;
     let lastError: PurpleumeErrorImpl | undefined;
+    // A node that cannot be reached (an edge whose host is down sends no
+    // close code) is left for another one after a few attempts in a row, and
+    // once when the resume window has passed. A resume is still asked for
+    // while the window lasts: the node that holds the session is behind every
+    // endpoint of the region, and a node that cannot resume joins afresh.
+    const canMove = (this.rtcUrl === undefined || this.rtcUrl === '') && this.options.edge !== 'off';
+    let unavailableRun = 0;
+    let movedPastWindow = false;
 
     for (let attempt = 1; ; attempt++) {
-      if (attempt > policy.maxAttempts) {
+      if (reconnectExhausted(policy, attempt, Date.now() - droppedAt, this.resumeWindowMs)) {
         this.finalize('reconnect_failed', lastError ?? err('connection_failed', 'the connection could not be re-established'));
         return;
       }
@@ -2382,6 +2560,19 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         nextEndpoint = 0;
         this.setEndpoint(list[0]!);
         this.log.info(`moving off ${draining} to ${this.url}`);
+      } else if (!fresh && canMove) {
+        const pastWindow = Date.now() - droppedAt >= this.resumeWindowMs;
+        if (unavailableRun >= MOVE_AFTER_FAILURES || (pastWindow && !movedPastWindow && unavailableRun > 0)) {
+          if (pastWindow) movedPastWindow = true;
+          unavailableRun = 0;
+          const unreachable = this.url;
+          const { signal: _connectSignal, ...options } = this.options;
+          const list = await RoomImpl.endpointsFor(this.claims, options, unreachable);
+          if (stale()) return;
+          this.endpoints = list;
+          this.setEndpoint(list[0]!);
+          this.log.info(`${unreachable} cannot be reached, trying ${this.url}`);
+        }
       }
 
       const resume =
@@ -2401,6 +2592,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         if (!(e instanceof JoinFailure)) throw e;
         lastError = e.error;
         this.log.info(`reconnect attempt ${attempt} failed`, e.error);
+        unavailableRun = nodeUnavailable(e) ? unavailableRun + 1 : 0;
         if (reselected && nodeUnavailable(e) && nextEndpoint + 1 < this.endpoints.length) {
           nextEndpoint++;
           this.setEndpoint(this.endpoints[nextEndpoint]!);
@@ -2437,6 +2629,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   private finalize(reason: DisconnectReason, error?: PurpleumeErrorImpl): void {
     if (this._state === 'disconnected') return;
     this._state = 'disconnected';
+    this.messages?.stop();
     this.loopId++;
     this.stopMonitor();
     if (this.restartTimer !== undefined) clearTimeout(this.restartTimer);

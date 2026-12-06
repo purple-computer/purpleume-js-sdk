@@ -127,6 +127,49 @@ export async function captureScreen(options: ScreenOptions = {}): Promise<MediaS
   return track;
 }
 
+/**
+ * Largest screen-share picture, width x height, the server forwards in a room
+ * of each class (joined.limits.maxResolution). The same values as the
+ * server's internal/sfu/roomclass.go: one class step above the room
+ * (2560x1440, 3840x2160, 7680x4320) with its 1.5 times slack. A class not
+ * listed here is not scaled (O3 KU7).
+ */
+export const SCREEN_MAX_PIXELS: Readonly<Record<string, number>> = Object.freeze({
+  '720p': 1.5 * 2560 * 1440,
+  '1080p': 1.5 * 3840 * 2160,
+  '2160p': 1.5 * 7680 * 4320,
+});
+
+/**
+ * Size a screen share of `width` x `height` is scaled down to in a room of
+ * `maxResolution`, keeping its proportions (both sides even), or `undefined`
+ * when it already fits, its size is unknown or the class is unknown.
+ */
+export function screenShareSize(width: number, height: number, maxResolution: string | undefined): [number, number] | undefined {
+  const max = maxResolution === undefined ? undefined : SCREEN_MAX_PIXELS[maxResolution];
+  if (max === undefined || !(width > 0) || !(height > 0) || width * height <= max) return undefined;
+  const scale = Math.sqrt(max / (width * height));
+  let w = 2 * Math.floor((width * scale) / 2);
+  let h = 2 * Math.floor((height * scale) / 2);
+  // Floating point may land one step over; step down until it fits.
+  while (w * h > max) {
+    if (w / width >= h / height) w -= 2;
+    else h -= 2;
+  }
+  return [Math.max(w, 2), Math.max(h, 2)];
+}
+
+/**
+ * `scaleResolutionDownBy` for a screen share of `width` x `height` in a room
+ * of `maxResolution`: the encoder then sends at most
+ * {@link screenShareSize}. `undefined` when the picture already fits, its
+ * size is unknown or the class is unknown.
+ */
+export function screenScaleDown(width: number, height: number, maxResolution: string | undefined): number | undefined {
+  const fit = screenShareSize(width, height, maxResolution);
+  return fit ? Math.max(width / fit[0], height / fit[1]) : undefined;
+}
+
 /** Default send cap for a camera of the given capture size, bits per second. */
 export function cameraBitrate(width: number, height: number): number {
   const pixels = width * height;

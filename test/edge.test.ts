@@ -169,6 +169,17 @@ describe('chooseEndpoint', () => {
 describe('chooseEndpoint for the region global', () => {
   const chooseGlobal = () => chooseEndpoint('global', { homeUrl: GHOME });
 
+  it('an sjc token (the old name of global) uses the global entry when the list has no sjc', async () => {
+    mockNetwork({ [C1]: { rttMs: 30 }, [C2]: { rttMs: 40 }, [E1]: { rttMs: 20 } }, [globalWithCores([E1])]);
+    const list = await chooseEndpoint('sjc', { homeUrl: HOME });
+    expect(urls(list)).toEqual([E1, C1, C2, GHOME]);
+  });
+
+  it('an sjc token keeps an sjc entry when the list still has one', async () => {
+    mockNetwork({ [E1]: { rttMs: 20 }, [E2]: { rttMs: 60 } }, [globalWithCores([]), region()]);
+    expect(urls(await chooseEndpoint('sjc', { homeUrl: HOME }))).toEqual([E1, E2, HOME]);
+  });
+
   it('chooses among the edges of the global entry, its URL last', async () => {
     const net = mockNetwork({ [HOME]: { rttMs: 120 }, [E1]: { rttMs: 20 }, [E2]: { rttMs: 60 } }, [region([]), globalRegion()]);
     const list = await chooseGlobal();
@@ -439,6 +450,94 @@ describe('Room.connect with edges', () => {
     expect(opened).toEqual([E1, E1]);
     expect(f.server.conn.received[0]!['resume']).toBeDefined();
     expect(net.measured.length).toBe(before);
+  });
+
+  it('leaves an edge that cannot be reached after three attempts in a row, still asking to resume (O3 W3)', async () => {
+    mockNetwork({ [HOME]: { rttMs: 120 }, [E1]: { rttMs: 20 }, [E2]: { rttMs: 60 } });
+    const room = await connect();
+    const sid = room.localParticipant.sid;
+    // E1's host is down: its sockets close without a close code the server chose.
+    f.server.intercept = (conn, m) => {
+      if (m['type'] === 'join' && conn.ws.url === E1) {
+        conn.close(1006);
+        return true;
+      }
+      return false;
+    };
+    const seen: string[] = [];
+    room.on('disconnected', (e) => seen.push(e.reason));
+    f.server.conn.close(1006);
+    await flush();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flush();
+    expect(seen).toEqual([]);
+    expect(room.state).toBe('connected');
+    expect(opened).toEqual([E1, E1, E1, E1, E2]);
+    // Within the resume window: the session is resumed through the other edge.
+    expect(f.server.conn.received[0]!['resume']).toBeDefined();
+    expect(room.localParticipant.sid).toBe(sid);
+    expect(room.connectionInfo).toEqual({ url: E2, via: 'edge', edgeId: 'sjc-e2', rttMs: 60 });
+  });
+
+  it('does not leave the edge for failures another node would repeat', async () => {
+    mockNetwork({ [HOME]: { rttMs: 120 }, [E1]: { rttMs: 20 }, [E2]: { rttMs: 60 } });
+    const room = await connect();
+    let n = 0;
+    f.server.intercept = (conn, m) => {
+      if (m['type'] === 'join' && n < 4) {
+        n++;
+        conn.send({ type: 'error', replyTo: m['id'], code: 'rate_limited', message: 'slow down', fatal: true, retryAfter: 1 });
+        conn.close(4429);
+        return true;
+      }
+      return false;
+    };
+    f.server.conn.close(1006);
+    await flush();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flush();
+    expect(room.state).toBe('connected');
+    expect(new Set(opened)).toEqual(new Set([E1]));
+  });
+
+  it('token_in_use on the first connect: waits retryAfter on the same node instead of trying the next (O3 W10)', async () => {
+    mockNetwork({ [HOME]: { rttMs: 120 }, [E1]: { rttMs: 20 }, [E2]: { rttMs: 60 } });
+    let n = 0;
+    f.server.intercept = (conn, m) => {
+      if (m['type'] === 'join' && n < 1) {
+        n++;
+        conn.send({ type: 'error', replyTo: m['id'], code: 'region_at_capacity', message: 'in use', fatal: true, reason: 'token_in_use', retryAfter: 5 });
+        conn.close(4503);
+        return true;
+      }
+      return false;
+    };
+    const p = connect();
+    await flush();
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(opened).toEqual([E1]);
+    await vi.advanceTimersByTimeAsync(200);
+    const room = await p;
+    expect(opened).toEqual([E1, E1]);
+    expect(room.connectionInfo.url).toBe(E1);
+  });
+
+  it('token_in_use without reconnection: the first connect fails with the reason, on the first node only', async () => {
+    mockNetwork({ [HOME]: { rttMs: 120 }, [E1]: { rttMs: 20 }, [E2]: { rttMs: 60 } });
+    f.server.intercept = (conn, m) => {
+      if (m['type'] === 'join') {
+        conn.send({ type: 'error', replyTo: m['id'], code: 'region_at_capacity', message: 'in use', fatal: true, reason: 'token_in_use', retryAfter: 5 });
+        conn.close(4503);
+        return true;
+      }
+      return false;
+    };
+    await expect(Room.connect(makeToken(), { logLevel: 'silent', reconnect: false })).rejects.toMatchObject({
+      code: 'region_at_capacity',
+      reason: 'token_in_use',
+      retryAfterMs: 5000,
+    });
+    expect(opened).toEqual([E1]);
   });
 
   it('falls back to a core when no edge answers, and reports it', async () => {

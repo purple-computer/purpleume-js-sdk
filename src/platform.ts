@@ -74,8 +74,12 @@ export function captureStopsInBackground(_kind: string): boolean {
 
 /** What {@link watchPage} reports. */
 export interface PageHandlers {
-  /** The page went away without becoming hidden (`pagehide`). */
-  hidden(): void;
+  /**
+   * The page went away without becoming hidden (`pagehide`). `unloading` is
+   * true when the page is being discarded (closed, reloaded, navigated away
+   * from) rather than kept in the back/forward cache (`persisted`).
+   */
+  hidden(unloading?: boolean): void;
   /** The page is visible again (`visibilitychange` to visible, `pageshow`). */
   shown(): void;
   /** A capture device was plugged in or removed. */
@@ -85,7 +89,7 @@ export interface PageHandlers {
 /** Follow the page between foreground and background, and device changes. Returns the unsubscribe functions. */
 export function watchPage(h: PageHandlers): Array<() => void> {
   const off: Array<() => void> = [];
-  const listen = (target: unknown, type: string, listener: () => void): void => {
+  const listen = (target: unknown, type: string, listener: (ev: Event) => void): void => {
     const t = target as Partial<EventTarget> | null | undefined;
     if (!t || typeof t.addEventListener !== 'function' || typeof t.removeEventListener !== 'function') return;
     t.addEventListener(type, listener);
@@ -95,7 +99,7 @@ export function watchPage(h: PageHandlers): Array<() => void> {
     if (!pageHidden()) h.shown();
   });
   const win = typeof window !== 'undefined' ? window : undefined;
-  listen(win, 'pagehide', () => h.hidden());
+  listen(win, 'pagehide', (ev) => h.hidden((ev as Partial<PageTransitionEvent> | undefined)?.persisted === false));
   listen(win, 'pageshow', () => h.shown());
   listen(mediaDevices(), 'devicechange', () => h.devicesChanged());
   return off;

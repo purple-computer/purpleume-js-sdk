@@ -76,7 +76,7 @@ describe('connect and join', () => {
     expect(join['id']).toBe(1);
     expect(join['token']).toBe(token);
     expect(join['resume']).toBeUndefined();
-    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.1', platform: 'chrome/142' });
+    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.2', platform: 'chrome/142' });
 
     expect(room.state).toBe('connected');
     expect(room.name).toBe('standup');
@@ -89,9 +89,48 @@ describe('connect and join', () => {
     expect(room.localParticipant.permissions).toEqual({
       canPublish: true,
       canSubscribe: true,
+      // No `joined.data`: the server offers no messages, whatever the grants say.
+      canSendMessages: false,
       sources: ['camera', 'microphone', 'screen'],
     });
     expect(room.moderationStatus).toEqual({ available: true, failMode: 'open' });
+  });
+
+  it('exposes the limits of joined, read-only, and follows them on resume', async () => {
+    const room = await connect();
+    expect(room.limits).toEqual({
+      maxPublishTracks: 4,
+      maxSubscribeTracks: 50,
+      maxParticipants: 50,
+      maxCameraBitrate: 1_500_000,
+      maxScreenBitrate: 2_500_000,
+      maxMessageBytes: 65_536,
+    });
+    expect(Object.isFrozen(room.limits)).toBe(true);
+    f.server.intercept = (conn, m) => {
+      if (m['type'] !== 'join') return false;
+      f.server.joined(conn, m, {
+        limits: {
+          maxPublishTracks: 2,
+          maxSubscribeTracks: 10,
+          maxParticipants: 10,
+          maxCameraBitrate: 4_000_000,
+          maxScreenBitrate: 6_000_000,
+          maxResolution: '1080p',
+          maxMessageBytes: 32_768,
+        },
+      });
+      return true;
+    };
+    f.server.conn.close(1006);
+    // The first retry waits a random part of the initial delay: wait past all of it.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    expect(room.state).toBe('connected');
+    expect(f.server.conn.received[0]!['resume']).toBeDefined();
+    expect(room.limits?.maxResolution).toBe('1080p');
+    expect(room.limits?.maxPublishTracks).toBe(2);
+    expect(room.limits?.maxMessageBytes).toBe(32_768);
   });
 
   it('creates one PeerConnection with the unmodified iceServers', async () => {
@@ -371,6 +410,36 @@ describe('publishing', () => {
     expect(await code(lp.publishMicrophone())).toBe('not_connected');
   });
 
+  it('refuses camera and screen video in an audio room before capturing; the microphone works', async () => {
+    f.server.intercept = (conn, m) => {
+      if (m['type'] !== 'join') return false;
+      f.server.joined(conn, m, {
+        limits: {
+          maxPublishTracks: 4,
+          maxSubscribeTracks: 50,
+          maxParticipants: 50,
+          maxCameraBitrate: 0,
+          maxScreenBitrate: 0,
+          maxResolution: 'audio',
+          maxMessageBytes: 65_536,
+        },
+      });
+      return true;
+    };
+    const room = await connect();
+    const lp = room.localParticipant;
+    expect(room.limits?.maxResolution).toBe('audio');
+    expect(await code(lp.publishCamera())).toBe('forbidden');
+    expect(await code(lp.publishScreen())).toBe('forbidden');
+    const own = videoTrack();
+    expect(await code(lp.publishTrack(own, { source: 'camera' }))).toBe('forbidden');
+    expect(own.readyState).toBe('live');
+    expect(f.captures).toHaveLength(0);
+    expect(f.server.conn.of('offer')).toHaveLength(0);
+    await lp.publishMicrophone();
+    expect(f.server.conn.of('offer')).toHaveLength(1);
+  });
+
   it('maps capture failures to device errors', async () => {
     const room = await connect();
     f.failCapture(Object.assign(new Error('denied'), { name: 'NotAllowedError' }));
@@ -555,6 +624,7 @@ describe('subscribing', () => {
     conn.send({ type: 'participantLeft', participantSid: 'pa_remote_8', reason: 'left' });
     await flush();
     expect(names(seen)).toEqual(['trackUnsubscribed', 'trackUnpublished', 'trackUnsubscribed', 'trackUnpublished', 'participantLeft']);
+    expect(seen.at(-1)![1]['reason']).toBe('left');
     expect(room.remoteParticipants.has('user-8')).toBe(false);
     expect(conn.last('offer')!['subscriptions']).toEqual([]);
     expect(f.pc().transceivers.map((t) => t.direction)).toEqual(['inactive', 'inactive']);
@@ -807,7 +877,7 @@ describe('moderation', () => {
     expect(pub.moderation).toBe('flagged');
     expect(created.style.filter).toBe(BLUR_FILTER);
     expect(own.style.filter).toBe(BLUR_FILTER);
-    expect(seen[0]![1]).toMatchObject({ participant: p, publication: pub, state: 'flagged', category: 'sexual', action: 'blur' });
+    expect(seen[0]![1]).toMatchObject({ participant: p, publication: pub, state: 'flagged', category: 'sexual', action: 'blur', incidentId: 'inc_1' });
     // Elements attached while flagged are blurred too; detaching removes the blur.
     const late = element();
     pub.track!.attach(late);
@@ -847,10 +917,13 @@ describe('moderation', () => {
     pubS.track!.attach(elS);
     expect(elS.style.filter).toBe(BLUR_FILTER);
 
+    const seen = record(room, 'moderation');
     conn.send({ type: 'moderation', trackSid: 'tr_a', participantSid: 'pa_remote_7', state: 'clear', category: 'sexual', action: 'blur' });
     await flush();
     expect(elA.style.filter).toBe('');
     expect(elS.style.filter).toBe(BLUR_FILTER);
+    // No incidentId from the server: none on the event.
+    expect('incidentId' in seen[0]![1]).toBe(false);
   });
 
   it('blurs the local preview too: the publisher receives moderation for its own track', async () => {
@@ -1519,6 +1592,63 @@ describe('reconnection', () => {
     expect(f.captures[0]!.track.stopped).toBe(true);
   });
 
+  it.each([
+    [4000, 'kicked', 'kicked', 'Removed by the REST API'],
+    [4000, 'banned', 'kicked', 'Banned'],
+    [4000, 'moderation', 'kicked', 'Removed by video moderation'],
+    [4403, 'account_suspended', 'forbidden', 'The account is suspended'],
+    [4403, 'free_allowance_exhausted', 'forbidden', 'The free allowance is used up'],
+  ])('close %i after kicked {reason: %s} ends with %s, the reason and the message on the error', async (closeCode, kicked, reason, message) => {
+    const room = await connect();
+    const seen = record(room, 'disconnected');
+    f.server.conn.send({ type: 'kicked', reason: kicked, message });
+    f.server.conn.close(closeCode);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(names(seen)).toEqual(['disconnected']);
+    expect(seen[0]![1]['reason']).toBe(reason);
+    const error = seen[0]![1]['error'] as PurpleumeError;
+    expect(error).toBeInstanceOf(PurpleumeError);
+    expect(error.code).toBe('forbidden');
+    expect(error.reason).toBe(kicked);
+    expect(error.message).toBe(message);
+    expect(error.retryable).toBe(false);
+  });
+
+  it.each([
+    [4001, 'room_closed'],
+    [4003, 'replaced'],
+  ])('close %i after kicked {reason: %s} ends with not_connected and the reason, like Android and iOS', async (closeCode, reason) => {
+    const room = await connect();
+    const seen = record(room, 'disconnected');
+    f.server.conn.send({ type: 'kicked', reason, message: 'The session ended' });
+    f.server.conn.close(closeCode);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(seen[0]![1]['reason']).toBe(reason);
+    const error = seen[0]![1]['error'] as PurpleumeError;
+    expect(error.code).toBe('not_connected');
+    expect(error.reason).toBe(reason);
+    expect(error.message).toBe('The session ended');
+    expect(error.retryable).toBe(false);
+  });
+
+  it('close 4001 without a kicked notice ends with room_closed and no error', async () => {
+    const room = await connect();
+    const seen = record(room, 'disconnected');
+    f.server.conn.close(4001);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(seen[0]![1]['reason']).toBe('room_closed');
+    expect(seen[0]![1]['error']).toBeUndefined();
+  });
+
+  it('close 4000 without a kicked notice ends with kicked and no error', async () => {
+    const room = await connect();
+    const seen = record(room, 'disconnected');
+    f.server.conn.close(4000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(seen[0]![1]['reason']).toBe('kicked');
+    expect(seen[0]![1]['error']).toBeUndefined();
+  });
+
   it.each([[1001], [1006], [1011], [1012], [1013], [4408], [3000]])('reconnects with resume after close code %i', async (closeCode) => {
     const room = await connect();
     f.server.conn.close(closeCode);
@@ -1685,7 +1815,7 @@ describe('reconnection', () => {
     expect((await mic).sid).toBe('tr_pub_1');
   });
 
-  it('refuses publish and subscribe while reconnecting', async () => {
+  it('refuses publish and subscribe while reconnecting (muting and unpublishing still work: reconnect-edges.test.ts)', async () => {
     f.server.participants = [wireParticipant(7, [wireTrack('tr_a')])];
     const room = await connect({ autoSubscribe: false });
     f.server.conn.close(1006);
@@ -1694,7 +1824,6 @@ describe('reconnection', () => {
     expect(await code(room.localParticipant.publishMicrophone())).toBe('not_connected');
     expect(await code(room.remoteParticipants.get('user-7')!.publications.get('tr_a')!.subscribe())).toBe('not_connected');
     expect(await code(room.getStats())).toBe('not_connected');
-    expect(await code(room.localParticipant.setMuted('microphone', true))).toBe('not_connected');
   });
 });
 
@@ -1725,11 +1854,14 @@ describe('server pushback events', () => {
     conn.send({ type: 'participantJoined', participant: { ...wireParticipant(7), future: true }, relay: { via: 'ams' } });
     conn.sendRaw('not json');
     conn.sendRaw(new ArrayBuffer(4));
+    const seen = record(room, 'participantLeft');
     conn.send({ type: 'participantLeft', participantSid: 'pa_remote_7', reason: 'a_new_reason' });
     conn.send({ type: 'trackMuted', participantSid: 'nobody', trackSid: 'tr_nothing', muted: true, by: 'server' });
     await flush();
     expect(room.state).toBe('connected');
     expect(room.remoteParticipants.size).toBe(0);
+    // An unknown reason is passed on as the server wrote it.
+    expect(seen[0]![1]['reason']).toBe('a_new_reason');
   });
 });
 

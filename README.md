@@ -9,7 +9,7 @@ No runtime dependencies. Ships ESM, CommonJS and TypeScript declarations.
 npm install @purpleume/rtc
 ```
 
-Preview release (`0.1.0-beta.1`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0-beta.2`) during beta testing: the API can still change between preview versions.
 The first published version already supports the region `global`.
 
 ## Minimal example
@@ -174,12 +174,25 @@ and load it directly:
   `{ edge: 'off' }` always uses the region's URL, and an explicit `rtcUrl`
   wins over both. `apiUrl` sets the REST API used for the lookup.
 - **Reconnection.** After a network drop the room goes to `reconnecting` and
-  the SDK retries with exponential backoff and full jitter (10 attempts by
-  default). It first resumes the session (participant and track ids are
-  kept); if that is no longer possible it joins again, republishes your
-  tracks and restores subscriptions (`reconnected.resumed === false`).
+  the SDK retries with exponential backoff and full jitter (at least 10
+  attempts, and by default on until a minute after the server's 60-second
+  resume window, about two minutes in all; an explicit `maxAttempts` stops
+  at exactly that many). It first resumes the session (participant and
+  track ids are kept); if that is no longer possible it joins again,
+  republishes your tracks and restores subscriptions
+  (`reconnected.resumed === false`). A node that cannot be reached three
+  times in a row is left for another endpoint of the region. Muting and
+  `unpublish` work while `reconnecting`: they take effect at once and reach
+  the server on the new connection.
   Removal by the server (`kicked`, `room_closed`, `replaced`, `forbidden`,
   `unauthorized` without `getToken`) is final and never retried.
+  When the server said why (since `0.1.0-beta.2`), `disconnected.error` is a
+  `PurpleumeError` with `code: 'forbidden'`, the server's message and
+  `reason`: `kicked`, `banned` or `moderation` for the disconnect reason
+  `kicked`; `account_suspended` or `free_allowance_exhausted` for `forbidden`.
+  `participantLeft.reason` says why someone else left (`left`, `kicked`,
+  `banned`, `moderation`, `replaced`, `timeout`, ...; `reconnect` when the
+  SDK only noticed on a reconnect, and the participant may come back).
   After a resume your own tracks are brought in line with what the server
   holds: a mute or unmute the server made meanwhile fires `trackMuted`, a
   track that stopped being analysed (or is analysed again) fires
@@ -187,10 +200,18 @@ and load it directly:
   accordingly. Your own mute always stands: a reconnect never unmutes you.
 - **Limits.** `limitExceeded.limit` and `PurpleumeError.limit` carry the
   identifier the server names (`publish_tracks`, `subscribe_tracks`,
-  `room_participants`, `project_participants`, `region_capacity`; treat
-  others as opaque). On a server that names none, a refused publish or
+  `room_participants`, `project_participants`, `region_capacity`,
+  `video_resolution`, `video_bitrate`, `free_allowance`, `spending_limit`;
+  treat others as opaque). On a server that names none, a refused publish or
   subscribe reports `publish_tracks` / `subscribe_tracks`, and a refused
   `Room.connect` has no `limit`.
+  `room.limits` (since `0.1.0-beta.2`) holds the session's limits as the
+  server sent them (`maxPublishTracks`, `maxSubscribeTracks`,
+  `maxParticipants`, `maxCameraBitrate`, `maxScreenBitrate`,
+  `maxResolution`, `maxMessageBytes`); `undefined` before the room is
+  joined, refreshed on every reconnect. In an audio room
+  (`maxResolution: 'audio'`) `publishCamera`, `publishScreen` and video
+  through `publishTrack` reject with `forbidden` before anything is captured.
 - **Moderation.** While a track is flagged with action `blur`, every element
   attached through `track.attach()` gets a CSS `filter: blur(...)`, including
   your own preview. While the server withholds a track (flagged with action
@@ -200,7 +221,9 @@ and load it directly:
   yourself; the blackout of a withheld track stays on regardless, so an
   element never keeps showing video the server stopped forwarding. Events:
   `moderation`, `moderationStatus` (the room) and
-  `trackModerationStatus` (one track, with a `reason`).
+  `trackModerationStatus` (one track, with a `reason`). `moderation.incidentId`
+  (since `0.1.0-beta.2`) is the incident's id in the REST API and webhooks,
+  when the server recorded one.
   `room.moderationStatus.processedIn` is the region analysing the frames (it
   can differ from the room's region; a change while available is a
   fail-over), `room.localParticipant.videoModerated` whether your video is

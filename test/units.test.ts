@@ -4,7 +4,7 @@ import { fromWireError, PurpleumeErrorImpl } from '../src/errors.js';
 import { createLogger, redact, REDACTED, type LogSink } from '../src/logger.js';
 import { cameraBitrate, screenBitrate } from '../src/media.js';
 import { Negotiator } from '../src/negotiator.js';
-import { classifyClose, reasonWithoutRetry, reconnectDelay, resolvePolicy } from '../src/policy.js';
+import { classifyClose, reasonWithoutRetry, reconnectDelay, reconnectExhausted, resolvePolicy } from '../src/policy.js';
 import { normalizeStats, qualityOf } from '../src/stats.js';
 import { decodeToken, isExpired, overrideUrl, regionUrl, resolveUrl } from '../src/token.js';
 import { PurpleumeError } from '../src/index.js';
@@ -192,8 +192,10 @@ describe('retry policy', () => {
   });
 
   it('applies the contract defaults and computes delays', () => {
-    expect(resolvePolicy(undefined)).toEqual({ maxAttempts: 10, initialDelayMs: 300, maxDelayMs: 5000 });
-    expect(resolvePolicy({ maxAttempts: 20 })).toEqual({ maxAttempts: 20, initialDelayMs: 300, maxDelayMs: 5000 });
+    expect(resolvePolicy(undefined)).toEqual({ maxAttempts: 10, initialDelayMs: 300, maxDelayMs: 5000, pastWindowMs: 60_000 });
+    // An explicit maxAttempts means exactly that many attempts.
+    expect(resolvePolicy({ maxAttempts: 20 })).toEqual({ maxAttempts: 20, initialDelayMs: 300, maxDelayMs: 5000, pastWindowMs: 0 });
+    expect(resolvePolicy({ maxDelayMs: 3000 })).toMatchObject({ maxAttempts: 10, pastWindowMs: 60_000 });
     expect(resolvePolicy(false)).toBeUndefined();
     const policy = resolvePolicy(undefined)!;
     const top = (): number => 1;
@@ -201,13 +203,16 @@ describe('retry policy', () => {
     expect(reconnectDelay({ kind: 'fresh' }, 1, policy, undefined, top)).toBe(250);
     expect(reconnectDelay({ kind: 'capacity' }, 1, policy, undefined, top)).toBe(2000);
     expect(reconnectDelay({ kind: 'capacity' }, 9, policy, undefined, top)).toBe(30_000);
+    // token_in_use: never earlier than retryAfter (5 s), even on the first attempt.
+    expect(reconnectDelay({ kind: 'capacity' }, 1, policy, 5000, top)).toBe(5000);
+    expect(reconnectDelay({ kind: 'capacity' }, 1, policy, 5000, () => 0)).toBe(5000);
     expect(reconnectDelay({ kind: 'rateLimited' }, 1, policy, 4000, () => 0)).toBe(4000);
     expect(reconnectDelay({ kind: 'rateLimited' }, 1, policy, undefined, () => 0)).toBe(1000);
   });
 
   it('follows the schedule of protocol section 4.6: 300 ms, factor 2, 5 s cap, full jitter, 10 attempts', () => {
     const policy = resolvePolicy(undefined)!;
-    expect(policy).toEqual({ maxAttempts: 10, initialDelayMs: 300, maxDelayMs: 5000 });
+    expect(policy).toMatchObject({ maxAttempts: 10, initialDelayMs: 300, maxDelayMs: 5000 });
     const attempts = Array.from({ length: policy.maxAttempts }, (_, i) => i + 1);
     // The ceiling of each attempt; the same list is asserted in the Android SDK's tests.
     expect(attempts.map((n) => reconnectDelay({ kind: 'resume' }, n, policy, undefined, () => 1))).toEqual([
@@ -216,6 +221,19 @@ describe('retry policy', () => {
     // Full jitter: uniform from zero up to the ceiling.
     expect(attempts.map((n) => reconnectDelay({ kind: 'resume' }, n, policy, undefined, () => 0))).toEqual(Array(10).fill(0));
     expect(reconnectDelay({ kind: 'resume' }, 3, policy, undefined, () => 0.5)).toBe(600);
+  });
+
+  it('by default goes on after 10 attempts until a minute past the resume window; an explicit maxAttempts stops at it', () => {
+    const byDefault = resolvePolicy(undefined)!;
+    expect(reconnectExhausted(byDefault, 10, 50_000, 60_000)).toBe(false);
+    expect(reconnectExhausted(byDefault, 11, 35_000, 60_000)).toBe(false);
+    expect(reconnectExhausted(byDefault, 30, 119_999, 60_000)).toBe(false);
+    expect(reconnectExhausted(byDefault, 30, 120_000, 60_000)).toBe(true);
+    // The minimum stays: a fast failure of all ten attempts does not end it early, nor do the ten end it late.
+    expect(reconnectExhausted(byDefault, 5, 500_000, 60_000)).toBe(false);
+    const ten = resolvePolicy({ maxAttempts: 10 })!;
+    expect(reconnectExhausted(ten, 10, 35_000, 60_000)).toBe(false);
+    expect(reconnectExhausted(ten, 11, 35_000, 60_000)).toBe(true);
   });
 
   it('treats rate limiting the same wherever it shows: close 4429 or a fatal rate_limited', () => {

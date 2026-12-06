@@ -70,18 +70,42 @@ export interface ResolvedPolicy {
   maxAttempts: number;
   initialDelayMs: number;
   maxDelayMs: number;
+  /**
+   * Keep trying past `maxAttempts` until this long after the end of the
+   * server's resume window, measured from the drop. Only when the
+   * application left `maxAttempts` at its default; `0` otherwise.
+   */
+  pastWindowMs: number;
 }
 
-/** Apply the defaults of api.ts (10 attempts, 300 ms, 5000 ms). */
+/**
+ * How long the default policy goes on after the resume window (60 s) has
+ * ended: long enough for a join as a new session once the network is back.
+ */
+export const PAST_WINDOW_MS = 60_000;
+
+/** Apply the defaults of api.ts (10 attempts, 300 ms, 5000 ms, and on until a minute after the resume window). */
 export function resolvePolicy(policy: ReconnectPolicy | false | undefined): ResolvedPolicy | undefined {
   if (policy === false) return undefined;
-  const pick = (v: number | undefined, d: number): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
+  const valid = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  const pick = (v: number | undefined, d: number): number => (valid(v) ? v : d);
   const initialDelayMs = pick(policy?.initialDelayMs, 300);
   return {
     maxAttempts: Math.floor(pick(policy?.maxAttempts, 10)),
     initialDelayMs,
     maxDelayMs: Math.max(pick(policy?.maxDelayMs, 5000), initialDelayMs),
+    pastWindowMs: valid(policy?.maxAttempts) ? 0 : PAST_WINDOW_MS,
   };
+}
+
+/**
+ * Whether a reconnect gives up before attempt `attempt` (1-based).
+ * @param elapsedMs - Time since the connection dropped.
+ * @param resumeWindowMs - The server's resume window (`joined.resumeWindowMs`).
+ */
+export function reconnectExhausted(policy: ResolvedPolicy, attempt: number, elapsedMs: number, resumeWindowMs: number): boolean {
+  if (attempt <= policy.maxAttempts) return false;
+  return policy.pastWindowMs <= 0 || elapsedMs >= resumeWindowMs + policy.pastWindowMs;
 }
 
 /** Jitter for a rejoin after a drained node closed us (`4002`): "immediately, small jitter". */
@@ -89,7 +113,7 @@ export const FRESH_JITTER_MS = 250;
 
 /**
  * Delay before reconnect attempt `attempt` (1-based).
- * @param retryAfterMs - The server's `retryAfter`, with `rateLimited`.
+ * @param retryAfterMs - The server's `retryAfter`, with `rateLimited` and `capacity`.
  */
 export function reconnectDelay(
   action: CloseAction,
@@ -102,8 +126,12 @@ export function reconnectDelay(
     case 'fresh':
       return Math.round(random() * FRESH_JITTER_MS);
     case 'capacity':
-      // Section 6: start at 2 s, cap 30 s.
-      return backoffDelay(attempt, Math.max(policy.initialDelayMs, 2000), Math.max(policy.maxDelayMs, 30_000), random);
+      // Section 6: start at 2 s, cap 30 s. Never earlier than a `retryAfter`
+      // the server sent (always with `token_in_use`, section 5.3).
+      return Math.max(
+        retryAfterMs ?? 0,
+        backoffDelay(attempt, Math.max(policy.initialDelayMs, 2000), Math.max(policy.maxDelayMs, 30_000), random),
+      );
     case 'rateLimited':
       // Never earlier than the server asked (at least 1 s), then the usual backoff on top.
       return Math.max(retryAfterMs ?? 0, 1000) + backoffDelay(attempt, policy.initialDelayMs, policy.maxDelayMs, random);
