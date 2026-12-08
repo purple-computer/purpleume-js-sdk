@@ -140,7 +140,8 @@ function toEdge(raw: unknown): EdgeInfo | undefined {
   }
   // The server lists available edges only; anything else it may add later is not usable.
   if (e['status'] !== undefined && e['status'] !== 'available') return undefined;
-  return { id, name: typeof e['name'] === 'string' ? e['name'] : id, rtcUrl, pingUrl };
+  const pop = e['pop'];
+  return { id, name: typeof e['name'] === 'string' ? e['name'] : id, rtcUrl, pingUrl, ...(typeof pop === 'string' && pop !== '' ? { pop } : {}) };
 }
 
 function toCore(raw: unknown): RegionCore | undefined {

@@ -76,7 +76,7 @@ describe('connect and join', () => {
     expect(join['id']).toBe(1);
     expect(join['token']).toBe(token);
     expect(join['resume']).toBeUndefined();
-    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.2', platform: 'chrome/142' });
+    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.3', platform: 'chrome/142' });
 
     expect(room.state).toBe('connected');
     expect(room.name).toBe('standup');
@@ -227,6 +227,8 @@ describe('connect and join', () => {
     const result = code(p);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(await result).toBe('timeout');
+    // A server that takes the `join` late must not keep the session.
+    expect(f.server.conn.received.map((m) => m['type'])).toEqual(['join', 'leave']);
     expect(f.server.conn.clientClosed).toBeDefined();
   });
 
@@ -808,27 +810,146 @@ describe('mute', () => {
     expect(conn.of('offer')).toHaveLength(1); // no SDP exchange for mute
   });
 
-  it('follows a server mute and reverts an unmute the server refuses', async () => {
+  const serverMute = (room: Room, trackSid: string, muted: boolean): void =>
+    f.server.conn.send({ type: 'trackMuted', participantSid: room.localParticipant.sid, trackSid, muted, by: 'server' });
+
+  it('follows a server mute and refuses an unmute locally, before any media leaves', async () => {
     const room = await connect();
     const mic = await room.localParticipant.publishMicrophone();
+    const media = f.captures[0]!.track;
     const conn = f.server.conn;
     const seen = record(room, 'trackMuted');
-    conn.send({ type: 'trackMuted', participantSid: room.localParticipant.sid, trackSid: mic.sid, muted: true, by: 'server' });
+    serverMute(room, mic.sid, true);
     await flush();
     expect(mic.muted).toBe(true);
-    expect(f.captures[0]!.track.enabled).toBe(false);
+    expect(mic.mutedByServer).toBe(true);
+    expect(mic.mutedByPublisher).toBe(false);
+    expect(media.enabled).toBe(false);
 
+    const refused = await room.localParticipant.setMuted(mic, false).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(PurpleumeError);
+    expect((refused as PurpleumeError).code).toBe('forbidden');
+    await room.localParticipant.setMuted('microphone', false).catch(() => undefined);
+    expect(media.enabled).toBe(false);
+    expect(conn.of('mute')).toEqual([]);
+    expect(seen.map(([, e]) => e['muted'])).toEqual([true]);
+    expect(room.state).toBe('connected');
+
+    // Lifted, and the user had not muted: the microphone sends again.
+    serverMute(room, mic.sid, false);
+    await flush();
+    expect(mic.muted).toBe(false);
+    expect(mic.mutedByServer).toBe(false);
+    expect(media.enabled).toBe(true);
+    expect(seen.map(([, e]) => e['muted'])).toEqual([true, false]);
+  });
+
+  it('keeps the user muted when the server lifts its mute, if the user muted meanwhile', async () => {
+    const room = await connect();
+    const mic = await room.localParticipant.publishMicrophone();
+    const media = f.captures[0]!.track;
+    const conn = f.server.conn;
+    serverMute(room, mic.sid, true);
+    await flush();
+    const seen = record(room, 'trackMuted');
+
+    // Muting is the user's to say even while the server mutes the track: the server takes it as the publisher's.
+    await room.localParticipant.setMuted(mic, true);
+    expect(conn.of('mute')).toMatchObject([{ trackSid: mic.sid, muted: true }]);
+    expect(mic.muted).toBe(true);
+    expect(mic.mutedByPublisher).toBe(true);
+    expect(mic.mutedByServer).toBe(true);
+    // Same `muted`, but who holds it changed.
+    expect(seen.map(([, e]) => e['muted'])).toEqual([true]);
+
+    // The server lifts its mute; the publisher's still stands, so it states `muted: true` (control.go Mute).
+    serverMute(room, mic.sid, true);
+    await flush();
+    expect(mic.mutedByServer).toBe(false);
+    expect(mic.mutedByPublisher).toBe(true);
+    expect(mic.muted).toBe(true);
+    expect(media.enabled).toBe(false);
+    expect(conn.of('mute')).toHaveLength(1);
+
+    // A second server mute is a mute again, not a lift.
+    serverMute(room, mic.sid, true);
+    await flush();
+    expect(mic.mutedByServer).toBe(true);
+    serverMute(room, mic.sid, true);
+    await flush();
+    expect(mic.mutedByServer).toBe(false);
+
+    // Only the user unmutes it.
+    await room.localParticipant.setMuted(mic, false);
+    expect(conn.last('mute')).toMatchObject({ trackSid: mic.sid, muted: false });
+    expect(mic.muted).toBe(false);
+    expect(media.enabled).toBe(true);
+  });
+
+  it('keeps the user muted when the lift crosses the user mute on the way', async () => {
+    const room = await connect();
+    const mic = await room.localParticipant.publishMicrophone();
+    const media = f.captures[0]!.track;
+    serverMute(room, mic.sid, true);
+    await flush();
+    await room.localParticipant.setMuted(mic, true);
+    // The server lifted its mute before it read our `mute`: it states `muted: false`.
+    serverMute(room, mic.sid, false);
+    await flush();
+    expect(mic.mutedByServer).toBe(false);
+    expect(mic.muted).toBe(true);
+    expect(media.enabled).toBe(false);
+  });
+
+  it('takes the mute back when the server mutes the track while an unmute is on its way', async () => {
+    const room = await connect();
+    const mic = await room.localParticipant.publishMicrophone();
+    const media = f.captures[0]!.track;
+    await room.localParticipant.setMuted(mic, true);
     f.server.intercept = (c, m) => {
       if (m['type'] !== 'mute') return false;
+      // The REST mute came first; the unmute is then refused.
+      c.send({ type: 'trackMuted', participantSid: room.localParticipant.sid, trackSid: mic.sid, muted: true, by: 'server' });
       c.send({ type: 'error', replyTo: m['id'], code: 'forbidden', message: 'track was muted by the server', fatal: false });
       return true;
     };
     await room.localParticipant.setMuted(mic, false);
     await flush();
     expect(mic.muted).toBe(true);
+    expect(mic.mutedByServer).toBe(true);
+    // The server still holds the publisher's mute: so does the SDK.
+    expect(mic.mutedByPublisher).toBe(true);
+    expect(media.enabled).toBe(false);
+    f.server.intercept = undefined;
+
+    // So the lift says `muted: true`, and the track stays muted until the user unmutes it.
+    serverMute(room, mic.sid, true);
+    await flush();
+    expect(mic.mutedByServer).toBe(false);
+    expect(mic.muted).toBe(true);
+    expect(f.server.conn.of('mute')).toHaveLength(2);
+  });
+
+  it('applies a server mute of a new publication that arrives before its answer is applied', async () => {
+    const room = await connect();
+    f.server.intercept = (c, m) => {
+      if (m['type'] !== 'offer') return false;
+      // The server tells the publisher of a muted source right after the answer;
+      // the SDK may still be applying the answer then.
+      c.send({ type: 'trackMuted', participantSid: room.localParticipant.sid, trackSid: 'tr_pub_1', muted: true, by: 'server' });
+      f.server.answer(c, m);
+      return true;
+    };
+    const seen = record(room, 'trackMuted');
+    const mic = await room.localParticipant.publishMicrophone();
+    expect(mic.sid).toBe('tr_pub_1');
+    expect(mic.muted).toBe(true);
+    expect(mic.mutedByServer).toBe(true);
     expect(f.captures[0]!.track.enabled).toBe(false);
-    expect(seen.map(([, e]) => e['muted'])).toEqual([true, false, true]);
-    expect(room.state).toBe('connected');
+    // Known before `trackPublished`: no event of its own.
+    expect(seen).toEqual([]);
+    // Not a lift of anything: it is the first word on this track.
+    expect(f.server.conn.of('mute')).toEqual([]);
   });
 
   it('reports remote mute changes', async () => {
@@ -853,6 +974,37 @@ describe('moderation', () => {
     category: 'sexual',
     action,
     incidentId: 'inc_1',
+  });
+
+  it('moves an element attached to another track without a detach, cover and all', async () => {
+    f.server.participants = [wireParticipant(7, [wireTrack('tr_a')]), wireParticipant(8, [wireTrack('tr_b')])];
+    const room = await connect();
+    await flush();
+    const conn = f.server.conn;
+    const a = room.remoteParticipants.get('user-7')!.publications.get('tr_a')!;
+    const b = room.remoteParticipants.get('user-8')!.publications.get('tr_b')!;
+    const el = element();
+    a.track!.attach(el);
+    conn.send(flagged('tr_b', 'pa_remote_8'));
+    await flush();
+    // Attached to b without being detached from a: a lets go of it.
+    b.track!.attach(el);
+    expect(a.track!.attachedElements).toEqual([]);
+    expect(b.track!.attachedElements).toEqual([el]);
+    expect(el.style.filter).toBe(BLUR_FILTER);
+    // What happens to a no longer reaches the element: a flag of a and its clear leave b's blur on.
+    conn.send(flagged('tr_a', 'pa_remote_7'));
+    await flush();
+    conn.send({ ...flagged('tr_a', 'pa_remote_7'), state: 'clear' });
+    await flush();
+    expect(el.style.filter).toBe(BLUR_FILTER);
+    a.track!.detach();
+    expect(el.style.filter).toBe(BLUR_FILTER);
+    expect((el.srcObject as unknown as { getTracks(): unknown[] }).getTracks()).toEqual([b.track!.mediaStreamTrack]);
+    // And back again.
+    a.track!.attach(el);
+    expect(b.track!.attachedElements).toEqual([]);
+    expect(el.style.filter).toBe('');
   });
 
   it('blurs attached elements while flagged with action blur and restores them on clear', async () => {
@@ -1126,6 +1278,41 @@ describe('trackModerationStatus', () => {
     ]);
     expect(a.moderation).toBe('unavailable');
     expect(room.state).toBe('connected');
+  });
+
+  it('takes "off": the track is no longer moderated, its cover is lifted and an outage leaves it alone', async () => {
+    f.server.participants = [wireParticipant(7, [wireTrack('tr_a'), wireTrack('tr_b', 'screen')])];
+    const room = await connect();
+    await flush();
+    const p = room.remoteParticipants.get('user-7')!;
+    const a = p.publications.get('tr_a')!;
+    const b = p.publications.get('tr_b')!;
+    const elA = element();
+    const elB = element();
+    a.track!.attach(elA);
+    b.track!.attach(elB);
+    f.server.conn.send(status('tr_a', 'pa_remote_7', 'unavailable', { reason: 'project_concurrency' }));
+    f.server.conn.send({ type: 'moderation', trackSid: 'tr_b', participantSid: 'pa_remote_7', state: 'flagged', category: 'sexual', action: 'blur' });
+    await flush();
+    expect([elA.style.filter, elB.style.filter]).toEqual([PLACEHOLDER_FILTER, BLUR_FILTER]);
+    const seen = record(room, 'trackModerationStatus');
+
+    f.server.conn.send(status('tr_a', 'pa_remote_7', 'off', { failMode: 'open' }));
+    // Even without the `moderation {state: "clear"}` that should come first, "off" lifts a flag.
+    f.server.conn.send(status('tr_b', 'pa_remote_7', 'off', { failMode: 'open' }));
+    await flush();
+    expect([a.moderation, b.moderation]).toEqual(['off', 'off']);
+    expect([elA.style.filter, elB.style.filter]).toEqual(['', '']);
+    expect(seen).toEqual([
+      ['trackModerationStatus', { participant: p, publication: a, moderation: 'off', failMode: 'open' }],
+      ['trackModerationStatus', { participant: p, publication: b, moderation: 'off', failMode: 'open' }],
+    ]);
+
+    // A track that is not moderated is not made unavailable by an outage.
+    f.server.conn.send({ type: 'moderationStatus', available: false, failMode: 'closed' });
+    await flush();
+    expect(a.moderation).toBe('off');
+    expect(elA.style.filter).toBe('');
   });
 
   it('removes the placeholder when moderationStatus reports recovery, unless the track is named again', async () => {
@@ -1445,6 +1632,50 @@ describe('reconnection', () => {
     expect(seen[5]![1]).toEqual({ resumed: false });
   });
 
+  it('does not turn a server mute into a mute of the user over a fresh rejoin', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5); // first attempt after 150 ms
+    const room = await connect();
+    const lp = room.localParticipant;
+    const cam = await lp.publishCamera();
+    const mic = await lp.publishMicrophone();
+    const camMedia = f.captures[0]!.track;
+    const micMedia = f.captures[1]!.track;
+    // The server muted both; the user muted the camera too.
+    for (const pub of [cam, mic]) {
+      f.server.conn.send({ type: 'trackMuted', participantSid: lp.sid, trackSid: pub.sid, muted: true, by: 'server' });
+    }
+    await flush();
+    await lp.setMuted(cam, true);
+
+    f.server.acceptResume = false;
+    f.server.conn.close(1006);
+    await vi.advanceTimersByTimeAsync(150);
+    await flush();
+    expect(room.state).toBe('connected');
+    const conn = f.server.conn;
+    const cam2 = lp.getPublication('camera')!;
+    const mic2 = lp.getPublication('microphone')!;
+    expect(cam2.sid).not.toBe(cam.sid);
+    // The new session holds no server mute: only the user's own is sent again.
+    expect(conn.of('mute')).toMatchObject([{ trackSid: cam2.sid, muted: true }]);
+    expect(cam2.muted).toBe(true);
+    expect(cam2.mutedByPublisher).toBe(true);
+    expect(cam2.mutedByServer).toBe(false);
+    expect(camMedia.enabled).toBe(false);
+    expect(mic2.muted).toBe(false);
+    expect(mic2.mutedByServer).toBe(false);
+    expect(micMedia.enabled).toBe(true);
+
+    // A server that carries the mute over tells the new publication: it is the server's again.
+    conn.send({ type: 'trackMuted', participantSid: lp.sid, trackSid: mic2.sid, muted: true, by: 'server' });
+    await flush();
+    expect(mic2.mutedByServer).toBe(true);
+    expect(micMedia.enabled).toBe(false);
+    conn.send({ type: 'trackMuted', participantSid: lp.sid, trackSid: mic2.sid, muted: false, by: 'server' });
+    await flush();
+    expect(micMedia.enabled).toBe(true);
+  });
+
   it('restores explicit subscriptions after a fresh rejoin with autoSubscribe off', async () => {
     f.server.participants = [wireParticipant(7, [wireTrack('tr_a'), wireTrack('tr_m', 'microphone')])];
     const room = await connect({ autoSubscribe: false });
@@ -1485,6 +1716,32 @@ describe('reconnection', () => {
     // A new token still resumes the session.
     expect(join['resume']).toMatchObject({ participantSid: 'pa_local_1' });
     expect(room.state).toBe('connected');
+  });
+
+  it.each([
+    ['room', { room: 'another-room' }],
+    ['identity', { sub: 'someone-else' }],
+  ])('ends instead of joining when getToken returns a token for another %s', async (_what, claims) => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5); // first attempt after 150 ms
+    const nowSec = Math.floor(Date.now() / 1000);
+    const getToken = vi.fn(() => Promise.resolve(makeToken({ exp: nowSec + 7200, ...claims })));
+    const room = await Room.connect(makeToken({ exp: nowSec + 60 }), { logLevel: 'silent', getToken });
+    rooms.push(room);
+    await room.localParticipant.publishMicrophone();
+    const seen = record(room, 'disconnected');
+    await vi.advanceTimersByTimeAsync(120_000);
+    const conns = f.server.conns.length;
+    f.server.conn.close(1006);
+    await vi.advanceTimersByTimeAsync(150);
+    await flush();
+    expect(getToken).toHaveBeenCalledTimes(1);
+    // No socket was opened with the other token.
+    expect(f.server.conns).toHaveLength(conns);
+    expect(room.state).toBe('disconnected');
+    expect(seen[0]![1]['reason']).toBe('unauthorized');
+    expect((seen[0]![1]['error'] as PurpleumeError).code).toBe('invalid_token');
+    // The microphone is let go of.
+    expect(f.captures[0]!.track.stopped).toBe(true);
   });
 
   it('ends with unauthorized when the token expired and there is no getToken', async () => {
@@ -1581,7 +1838,8 @@ describe('reconnection', () => {
     const room = await connect();
     await room.localParticipant.publishMicrophone();
     const seen = record(room, 'disconnected', 'reconnecting');
-    f.server.conn.send({ type: 'kicked', reason: 'kicked', message: 'bye' });
+    // Before 4401 (retried with a new token) a kicked notice would end the room as `kicked` (below).
+    if (closeCode !== 4401) f.server.conn.send({ type: 'kicked', reason: 'kicked', message: 'bye' });
     f.server.conn.close(closeCode);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(names(seen)).toEqual(['disconnected']);
@@ -1629,6 +1887,30 @@ describe('reconnection', () => {
     expect(error.reason).toBe(reason);
     expect(error.message).toBe('The session ended');
     expect(error.retryable).toBe(false);
+  });
+
+  it.each([
+    [1006, 'kicked', 'kicked', 'forbidden'],
+    [1006, 'banned', 'kicked', 'forbidden'],
+    [1006, 'room_closed', 'room_closed', 'not_connected'],
+    [1006, 'replaced', 'replaced', 'not_connected'],
+    [1006, 'free_allowance_exhausted', 'forbidden', 'forbidden'],
+    [1006, 'spending_limit', 'forbidden', 'forbidden'],
+    [4408, 'account_suspended', 'forbidden', 'forbidden'],
+    [4002, 'moderation', 'kicked', 'forbidden'],
+    [1006, 'reason_from_the_future', 'kicked', 'forbidden'],
+  ])('a retryable close %i after kicked {reason: %s} ends the room as %s instead of rejoining', async (closeCode, kicked, reason, code) => {
+    const room = await connect();
+    const seen = record(room, 'disconnected', 'reconnecting');
+    f.server.conn.send({ type: 'kicked', reason: kicked, message: 'bye' });
+    f.server.conn.close(closeCode);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(names(seen)).toEqual(['disconnected']);
+    expect(seen[0]![1]['reason']).toBe(reason);
+    const error = seen[0]![1]['error'] as PurpleumeError;
+    expect(error.code).toBe(code);
+    expect(error.reason).toBe(kicked);
+    expect(f.server.conns).toHaveLength(1);
   });
 
   it('close 4001 without a kicked notice ends with room_closed and no error', async () => {
@@ -1929,6 +2211,59 @@ describe('disconnect', () => {
     expect(conn.of('ping')).toHaveLength(0);
   });
 
+  it('does not leave after a resume join that timed out: the next attempt resumes the session', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5); // first attempt after 150 ms
+    const room = await connect();
+    f.server.autoJoin = false;
+    const before = f.server.conns.length;
+    f.server.conn.close(1006);
+    await vi.advanceTimersByTimeAsync(150);
+    const first = f.server.conns[before]!;
+    expect(first.of('join')[0]!['resume']).toBeDefined();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(first.clientClosed).toBeDefined();
+    expect(first.received.map((m) => m['type'])).toEqual(['join']);
+    expect(room.state).toBe('reconnecting');
+  });
+
+  it('resumes the session only to leave it when it disconnects between reconnect attempts', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5); // first attempt after 150 ms
+    const room = await connect();
+    const sid = room.localParticipant.sid;
+    f.server.refuse = 1;
+    const before = f.server.conns.length;
+    f.server.conn.close(1006);
+    await vi.advanceTimersByTimeAsync(150);
+    await flush();
+    // The first attempt could not connect; the next one waits.
+    expect(room.state).toBe('reconnecting');
+    expect(f.server.conns.length).toBe(before);
+    await room.disconnect();
+    await flush();
+    expect(f.server.conns.length).toBe(before + 1);
+    const conn = f.server.conn;
+    expect(conn.received.map((m) => m['type'])).toEqual(['join', 'leave']);
+    expect(conn.received[0]!['resume']).toMatchObject({ participantSid: sid });
+    expect(conn.clientClosed).toBeDefined();
+    // Nothing more: no reconnect after the disconnect.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.server.conns.length).toBe(before + 1);
+  });
+
+  it('leaves no session behind when it disconnects after the resume window', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5); // first attempt after 150 ms
+    const room = await connect();
+    f.server.refuse = 1000;
+    const before = f.server.conns.length;
+    f.server.conn.close(1006);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(room.state).toBe('reconnecting');
+    f.server.refuse = 0;
+    await room.disconnect();
+    await flush();
+    expect(f.server.conns.length).toBe(before);
+  });
+
   it('leaves the session when it disconnects while rejoining', async () => {
     const room = await connect();
     f.server.autoJoin = false;
@@ -2043,5 +2378,194 @@ describe('logging', () => {
     await room.localParticipant.publishMicrophone();
     expect(debug).not.toHaveBeenCalled();
     expect(info).not.toHaveBeenCalled();
+  });
+});
+
+describe('paused moderation', () => {
+  const paused = (trackSid: string, participantSid: string, extra: Msg = {}): Msg => ({
+    type: 'moderation',
+    trackSid,
+    participantSid,
+    state: 'paused',
+    reason: 'quota',
+    resumesAt: '2027-01-07T00:00:00Z',
+    ...extra,
+  });
+  const resumed = (trackSid: string, participantSid: string): Msg => ({ type: 'moderation', trackSid, participantSid, state: 'resumed' });
+
+  it('pauses a track: event with reason and resumesAt, publication state, and no cover even with fail mode closed', async () => {
+    f.server.participants = [wireParticipant(7, [wireTrack('tr_a')])];
+    f.server.moderation = { enabled: true, available: true, failMode: 'closed', processedIn: 'sjc' };
+    const room = await connect();
+    await flush();
+    const p = room.remoteParticipants.get('user-7')!;
+    const a = p.publications.get('tr_a')!;
+    const el = element();
+    a.track!.attach(el);
+    const seen = record(room, 'moderation');
+
+    f.server.conn.send(paused('tr_a', 'pa_remote_7'));
+    await flush();
+    expect(a.moderation).toBe('paused');
+    expect(a.moderationPause).toEqual({ reason: 'quota', resumesAt: new Date('2027-01-07T00:00:00Z') });
+    expect(el.style.filter).toBe('');
+    expect(seen).toEqual([
+      ['moderation', { participant: p, publication: a, state: 'paused', reason: 'quota', resumesAt: new Date('2027-01-07T00:00:00Z') }],
+    ]);
+    expect('category' in seen[0]![1]).toBe(false);
+    expect('action' in seen[0]![1]).toBe(false);
+
+    f.server.conn.send(resumed('tr_a', 'pa_remote_7'));
+    await flush();
+    expect(a.moderation).toBe('clear');
+    expect(a.moderationPause).toBeUndefined();
+    expect(el.style.filter).toBe('');
+    expect(seen[1]).toEqual(['moderation', { participant: p, publication: a, state: 'resumed' }]);
+    expect('reason' in seen[1]![1]).toBe(false);
+  });
+
+  it('lifts the placeholder of a track that was unavailable under fail mode closed', async () => {
+    f.server.participants = [wireParticipant(7, [wireTrack('tr_a')])];
+    const room = await connect();
+    await flush();
+    const a = room.remoteParticipants.get('user-7')!.publications.get('tr_a')!;
+    const el = element();
+    a.track!.attach(el);
+    f.server.conn.send({ type: 'trackModerationStatus', trackSid: 'tr_a', participantSid: 'pa_remote_7', moderation: 'unavailable', failMode: 'closed' });
+    await flush();
+    expect(el.style.filter).toBe(PLACEHOLDER_FILTER);
+    f.server.conn.send(paused('tr_a', 'pa_remote_7', { reason: 'review', resumesAt: undefined }));
+    await flush();
+    expect(a.moderation).toBe('paused');
+    expect(a.moderationPause).toEqual({ reason: 'review' });
+    expect(el.style.filter).toBe('');
+    // A later trackModerationStatus replaces the pause.
+    f.server.conn.send({ type: 'trackModerationStatus', trackSid: 'tr_a', participantSid: 'pa_remote_7', moderation: 'unavailable', failMode: 'closed' });
+    await flush();
+    expect(a.moderation).toBe('unavailable');
+    expect(a.moderationPause).toBeUndefined();
+    expect(el.style.filter).toBe(PLACEHOLDER_FILTER);
+  });
+
+  it('passes an unknown reason through and leaves out a resumesAt that is not a time', async () => {
+    f.server.participants = [wireParticipant(7, [wireTrack('tr_a')])];
+    const room = await connect();
+    await flush();
+    const a = room.remoteParticipants.get('user-7')!.publications.get('tr_a')!;
+    const seen = record(room, 'moderation');
+    f.server.conn.send(paused('tr_a', 'pa_remote_7', { reason: 'reason_from_the_future', resumesAt: 'soon' }));
+    await flush();
+    expect(a.moderationPause).toEqual({ reason: 'reason_from_the_future' });
+    expect(seen[0]![1]).toMatchObject({ state: 'paused', reason: 'reason_from_the_future' });
+    expect('resumesAt' in seen[0]![1]).toBe(false);
+  });
+
+  it('takes a paused track from joined and trackPublished without an event and without a cover', async () => {
+    f.server.participants = [
+      wireParticipant(7, [wireTrack('tr_a', 'camera', { moderation: 'paused', moderationPause: { reason: 'quota', resumesAt: '2027-01-07T00:00:00Z' } })]),
+    ];
+    f.server.moderation = { enabled: true, available: true, failMode: 'closed', processedIn: 'sjc' };
+    const room = await connect();
+    await flush();
+    const p = room.remoteParticipants.get('user-7')!;
+    const a = p.publications.get('tr_a')!;
+    expect(a.moderation).toBe('paused');
+    expect(a.moderationPause).toEqual({ reason: 'quota', resumesAt: new Date('2027-01-07T00:00:00Z') });
+    const elA = element();
+    a.track!.attach(elA);
+    expect(elA.style.filter).toBe('');
+
+    const seen = record(room, 'moderation');
+    f.server.conn.send({
+      type: 'trackPublished',
+      participantSid: 'pa_remote_7',
+      track: wireTrack('tr_s', 'screen', { moderation: 'paused', moderationPause: { reason: 'review' } }),
+    });
+    await flush();
+    const s = p.publications.get('tr_s')!;
+    expect(s.moderation).toBe('paused');
+    expect(s.moderationPause).toEqual({ reason: 'review' });
+    const elS = element();
+    s.track!.attach(elS);
+    expect(elS.style.filter).toBe('');
+    expect(seen).toEqual([]);
+  });
+
+  it('keeps a paused track paused through moderationStatus available false and true', async () => {
+    f.server.participants = [wireParticipant(7, [wireTrack('tr_a'), wireTrack('tr_b', 'screen')])];
+    const room = await connect();
+    await flush();
+    const p = room.remoteParticipants.get('user-7')!;
+    const a = p.publications.get('tr_a')!;
+    const b = p.publications.get('tr_b')!;
+    const el = element();
+    a.track!.attach(el);
+    f.server.conn.send(paused('tr_a', 'pa_remote_7'));
+    await flush();
+    f.server.conn.send({ type: 'moderationStatus', available: false, failMode: 'closed' });
+    await flush();
+    expect(a.moderation).toBe('paused');
+    expect(a.moderationPause?.reason).toBe('quota');
+    expect(el.style.filter).toBe('');
+    expect(b.moderation).toBe('unavailable');
+    f.server.conn.send({ type: 'moderationStatus', available: true, failMode: 'closed' });
+    await flush();
+    expect(a.moderation).toBe('paused');
+    expect(a.moderationPause?.reason).toBe('quota');
+    expect(b.moderation).toBe('clear');
+  });
+
+  it('ignores an unknown state and keeps flagged and clear as they were', async () => {
+    f.server.participants = [wireParticipant(7, [wireTrack('tr_a')])];
+    const room = await connect();
+    await flush();
+    const a = room.remoteParticipants.get('user-7')!.publications.get('tr_a')!;
+    const el = element();
+    a.track!.attach(el);
+    const seen = record(room, 'moderation');
+    f.server.conn.send({ type: 'moderation', trackSid: 'tr_a', participantSid: 'pa_remote_7', state: 'hibernating', reason: 'quota' });
+    await flush();
+    expect(seen).toEqual([]);
+    expect(a.moderation).toBe('clear');
+
+    f.server.conn.send(paused('tr_a', 'pa_remote_7'));
+    f.server.conn.send({ type: 'moderation', trackSid: 'tr_a', participantSid: 'pa_remote_7', state: 'flagged', category: 'sexual', action: 'blur' });
+    await flush();
+    expect(a.moderation).toBe('flagged');
+    expect(a.moderationPause).toBeUndefined();
+    expect(el.style.filter).toBe(BLUR_FILTER);
+    expect(seen[1]![1]).toMatchObject({ state: 'flagged', category: 'sexual', action: 'blur' });
+    f.server.conn.send({ type: 'moderation', trackSid: 'tr_a', participantSid: 'pa_remote_7', state: 'clear', category: 'sexual', action: 'blur' });
+    await flush();
+    expect(a.moderation).toBe('clear');
+    expect(el.style.filter).toBe('');
+    expect(seen.map(([, e]) => e['state'])).toEqual(['paused', 'flagged', 'clear']);
+  });
+
+  it('pauses the local preview, also when the pause arrives before the answer names the track', async () => {
+    f.server.autoAnswer = false;
+    f.server.moderation = { enabled: true, available: true, failMode: 'closed', processedIn: 'sjc' };
+    const room = await connect();
+    await flush();
+    const seen = record(room, 'moderation', 'trackPublished');
+    const publishing = room.localParticipant.publishCamera();
+    await flush();
+    const conn = f.server.conn;
+    conn.send(paused('tr_pub_1', room.localParticipant.sid));
+    await flush();
+    expect(seen).toEqual([]);
+    f.server.answer(conn, conn.last('offer')!);
+    const cam = await publishing;
+    expect(cam.moderation).toBe('paused');
+    expect(cam.moderationPause).toEqual({ reason: 'quota', resumesAt: new Date('2027-01-07T00:00:00Z') });
+    const self = cam.track.attach() as unknown as ReturnType<typeof element>;
+    expect(self.style.filter).toBe('');
+    expect(names(seen)).toEqual(['trackPublished', 'moderation']);
+    expect(seen[1]![1]).toMatchObject({ participant: room.localParticipant, publication: cam, state: 'paused', reason: 'quota' });
+
+    conn.send(resumed(cam.sid, room.localParticipant.sid));
+    await flush();
+    expect(cam.moderation).toBe('clear');
+    expect(seen[2]![1]).toMatchObject({ participant: room.localParticipant, state: 'resumed' });
   });
 });

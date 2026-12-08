@@ -3,7 +3,7 @@ import { Room } from '../src/index.js';
 import { SCREEN_MAX_PIXELS, screenScaleDown, screenShareSize } from '../src/media.js';
 import { FakeMediaStreamTrack, installFakes, makeToken, type Fakes, type Msg } from './fakes.js';
 
-// O3 KU7: the server (internal/sfu/roomclass.go, screenPixels times classSlack
+// The server (internal/sfu/roomclass.go, screenPixels times classSlack
 // 1.5) does not forward a screen share larger than this; these values must
 // stay the same as the server's.
 describe('screen share size per room class', () => {

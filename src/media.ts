@@ -132,7 +132,7 @@ export async function captureScreen(options: ScreenOptions = {}): Promise<MediaS
  * of each class (joined.limits.maxResolution). The same values as the
  * server's internal/sfu/roomclass.go: one class step above the room
  * (2560x1440, 3840x2160, 7680x4320) with its 1.5 times slack. A class not
- * listed here is not scaled (O3 KU7).
+ * listed here is not scaled.
  */
 export const SCREEN_MAX_PIXELS: Readonly<Record<string, number>> = Object.freeze({
   '720p': 1.5 * 2560 * 1440,

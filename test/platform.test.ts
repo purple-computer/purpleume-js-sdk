@@ -3,8 +3,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-// The React Native SDK replaces platform.ts and render.ts as a whole
-// (docs/internal/plans/react-native-sdk.md). That only works while the rest
+// The React Native SDK (@purpleume/react-native) replaces platform.ts and
+// render.ts as a whole. That only works while the rest
 // of the SDK reads the environment and renders through them. The element
 // observers (adaptive.ts, also replaced) and the timing API of the latency
 // probe (rtt.ts, which React Native has) are allowed as well.

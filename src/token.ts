@@ -5,6 +5,8 @@ import { decodeBase64Url } from './platform.js';
 export interface TokenClaims {
   region: string;
   room: string | undefined;
+  /** The identity (`sub`). */
+  subject: string | undefined;
   /** Expiry in ms since the epoch, when the token has one. */
   expiresAtMs: number | undefined;
 }
@@ -35,9 +37,11 @@ export function decodeToken(token: unknown): TokenClaims {
   if (typeof region !== 'string' || !REGION.test(region)) throw err('invalid_token', 'the connection token carries no region');
   const exp = claims['exp'];
   const room = claims['room'];
+  const sub = claims['sub'];
   return {
     region,
     room: typeof room === 'string' ? room : undefined,
+    subject: typeof sub === 'string' ? sub : undefined,
     expiresAtMs: typeof exp === 'number' && Number.isFinite(exp) ? exp * 1000 : undefined,
   };
 }

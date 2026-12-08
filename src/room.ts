@@ -9,6 +9,7 @@ import type {
   ModerationAction,
   ModerationCategory,
   ModerationFailMode,
+  ModerationPause,
   ModerationStatusEvent,
   MessagesState,
   TrackModerationStatusEvent,
@@ -55,6 +56,7 @@ import { Negotiator } from './negotiator.js';
 import { LocalParticipantImpl, RemoteParticipantImpl, type PublishHost } from './participant.js';
 import {
   classifyClose,
+  closeCodeForKicked,
   reasonWithoutRetry,
   reconnectDelay,
   reconnectExhausted,
@@ -145,9 +147,15 @@ interface PubSlot extends SendSpec {
   deferred: Deferred<LocalTrackPublicationImpl>;
   /** Set once the server assigned a track sid. */
   publication: LocalTrackPublicationImpl | undefined;
-  muted: boolean;
+  /**
+   * The user muted the track (`setMuted`). Kept apart from the server's mute:
+   * a mute the server lifts leaves the user's own in force.
+   */
+  userMuted: boolean;
   /** The server muted the track (REST): only the server can unmute it. */
   serverMuted: boolean;
+  /** The track sid the server's mute was last stated for (see `onOwnTrackMuted`). */
+  serverMutedSid: string | undefined;
   /** Elements to hand to the next Track object after a rejoin. */
   carry: HTMLMediaElement[];
   onEnded: (() => void) | undefined;
@@ -291,7 +299,18 @@ function moderationAction(raw: unknown): ModerationAction {
 }
 
 function moderationState(raw: unknown): TrackModerationState {
-  return raw === 'clear' || raw === 'flagged' || raw === 'unavailable' ? raw : 'off';
+  return raw === 'clear' || raw === 'flagged' || raw === 'unavailable' || raw === 'paused' ? raw : 'off';
+}
+
+/**
+ * Why moderation is paused (section 4.8 "Paused moderation"). Any reason is
+ * passed on unchanged; a `resumesAt` that is not a valid time is left out.
+ */
+function moderationPauseOf(reason: unknown, resumesAt: unknown): ModerationPause {
+  const r = typeof reason === 'string' ? reason : '';
+  if (typeof resumesAt !== 'string' || resumesAt === '') return { reason: r };
+  const at = new Date(resumesAt);
+  return Number.isNaN(at.getTime()) ? { reason: r } : { reason: r, resumesAt: at };
 }
 
 function failModeOf(raw: unknown): ModerationFailMode {
@@ -299,11 +318,16 @@ function failModeOf(raw: unknown): ModerationFailMode {
   return raw === 'closed' ? 'closed' : 'open';
 }
 
-/** What a `trackModerationStatus` said about one track. */
+/**
+ * What a `trackModerationStatus` said about one track, or (`paused`, kept for
+ * a track of our own whose sid is not known yet) a `moderation` pause.
+ */
 interface TrackStatus {
-  moderation: 'unavailable' | 'clear' | 'flagged';
+  moderation: 'unavailable' | 'clear' | 'flagged' | 'off' | 'paused';
   reason: string | undefined;
   failMode: ModerationFailMode;
+  /** With `paused`. */
+  pause?: ModerationPause;
 }
 
 function moderationStatusOf(available: boolean, failMode: unknown, processedIn: unknown): ModerationStatusEvent {
@@ -341,6 +365,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     if (options.edge === 'off') return [{ url: homeUrl, via: 'home' }];
     return chooseEndpoint(claims.region, {
       homeUrl,
+      ...(claims.room !== undefined ? { room: claims.room } : {}),
       ...(options.apiUrl !== undefined ? { apiUrl: options.apiUrl } : {}),
       ...(exclude !== undefined ? { exclude: [exclude] } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -358,6 +383,12 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   private unmoderated: string | undefined;
   /** Status of tracks of our own that arrived before the answer named them. */
   private readonly earlyStatus = new Map<string, TrackStatus>();
+  /**
+   * `trackMuted {by: "server"}` for tracks of our own that arrived before the
+   * answer named them: the server tells a new publication of a muted source
+   * right after the answer, while the answer is still being applied.
+   */
+  private readonly earlyMute = new Map<string, boolean>();
   private readonly participants = new Map<string, RemoteParticipantImpl>();
   private readonly bySid = new Map<string, RemoteParticipantImpl>();
   private readonly emitter: Emitter<RoomEventMap>;
@@ -382,6 +413,8 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   private readonly negotiator: Negotiator;
   private resumeToken = '';
   private resumeWindowMs = 60_000;
+  /** When the connection the reconnect loop is replacing was lost. */
+  private droppedAt = 0;
   private wireLimits: WireLimits = {
     maxPublishTracks: 0,
     maxSubscribeTracks: 0,
@@ -466,7 +499,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
           const participant = m.from ? this.bySid.get(m.from.sid) : undefined;
           this.emitter.emit('message', participant ? { ...m, participant } : m);
         },
-        state: (state) => this.emitter.emit('messagesState', { state }),
+        state: (state, lost) => this.emitter.emit('messagesState', lost ? { state, lost: true } : { state }),
         hidden: () => this.pageHidden(),
       });
     }
@@ -604,10 +637,32 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       if (this._state === 'disconnected') return;
       // `leave` releases the session at once instead of holding it for the resume window.
       if (this.signal?.isOpen) this.signal.send({ type: 'leave' });
+      else this.releaseHeldSession();
       this.finalize('client_initiated');
     } catch (e) {
       this.log.error('disconnect failed', e);
     }
+  }
+
+  /**
+   * `disconnect()` while reconnecting, with no socket that has sent `join`:
+   * nothing to say `leave` on, and the server would hold the session for the
+   * rest of the resume window, a ghost to the others. Resume it on a
+   * socket of its own only to leave it. Best effort: nothing waits for it.
+   */
+  private releaseHeldSession(): void {
+    if (this._state !== 'reconnecting' || this.resumeToken === '' || !this.localParticipant) return;
+    // A rejoin that has sent `join` is left by finalize.
+    if (this.connecting?.joinSent) return;
+    if (Date.now() - this.droppedAt >= this.resumeWindowMs) return;
+    const resume = { participantSid: this.localParticipant.sid, resumeToken: this.resumeToken };
+    const token = this.token;
+    const signal = new SignalingConnection(this.url, this.log);
+    signal.open(OPEN_TIMEOUT_MS).then(() => {
+      signal.send({ type: 'join', token, resume, client: clientInfo() });
+      // The server takes messages in order: the session is resumed, then left.
+      signal.leave();
+    }, noop);
   }
 
   // --- connecting ----------------------------------------------------------
@@ -687,6 +742,11 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
           JOIN_TIMEOUT_MS,
         );
       } catch (e) {
+        // No `joined` in time: the server may still take the `join` late and
+        // then hold the session for the resume window, a ghost to the others
+        // that also keeps the token in use. `leave` after it ends it.
+        // Not for a resume: that would end the session we came back for.
+        if (!resume && !(e instanceof SignalClosedError)) signal.leave();
         throw this.joinFailure(e, 'the connection closed before the room was joined');
       }
       if (reply.type === 'error') {
@@ -744,6 +804,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       !this.moderationEnabled && typeof mod.unmoderatedReason === 'string' && mod.unmoderatedReason !== '' ? mod.unmoderatedReason : undefined;
     this._moderationStatus = moderationStatusOf(mod.available !== false, mod.failMode, mod.processedIn);
     this.earlyStatus.clear();
+    this.earlyMute.clear();
 
     const resumed = askedResume && joined.resumed === true && !!this.pc && joined.participant.sid === this.localParticipant?.sid;
     this._state = 'connected';
@@ -834,8 +895,12 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         this.emitter.emit('trackUnpublished', { participant: this.localParticipant, publication: pub });
       }
       if (slot.deferred.settled) slot.deferred = deferred();
-      // The new session's track is a new one: a mute by the server did not come along.
+      // The new session's track is a new one: a mute by the server did not
+      // come along (the server tells the new publication if it still holds
+      // one). The user's own mute stands and is sent with the publication.
       slot.serverMuted = false;
+      slot.serverMutedSid = undefined;
+      slot.mediaTrack.enabled = !slot.userMuted;
     }
     const incoming = new Set(joined.participants.map((w) => w.identity));
     for (const p of [...this.participants.values()]) {
@@ -1041,7 +1106,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       spec.simulcast && spec.source === 'camera' && kind === 'video' && simulcastSupported() ? simulcastPlan(width, height, total) : undefined;
     const rids = plan ? plan.encodings.map((e) => e.rid).join(',') : undefined;
     // The server does not forward a screen share larger than the room's class
-    // allows for screens (O3 KU7): the encoder sends it scaled down, keeping
+    // allows for screens: the encoder sends it scaled down, keeping
     // its proportions. A reused single-encoding video transceiver is set back to 1.
     const scale = spec.source === 'screen' && kind === 'video' ? screenScaleDown(width, height, this.wireLimits.maxResolution) : undefined;
     const single: RTCRtpEncodingParameters[] =
@@ -1312,7 +1377,6 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     track._adoptElements(slot.carry);
     slot.carry = [];
     const pub = new LocalTrackPublicationImpl(sid, slot.kind, slot.source, track);
-    pub._muted = slot.muted;
     pub._layers = slot.layers;
     if (slot.kind === 'video' && this.moderationEnabled) {
       pub._moderation = this._moderationStatus.available ? 'clear' : 'unavailable';
@@ -1323,10 +1387,19 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     const early = this.earlyStatus.get(sid);
     this.earlyStatus.delete(sid);
     if (early && slot.kind === 'video') this.applyTrackStatus(pub, early);
+    const earlyMute = this.earlyMute.get(sid);
+    this.earlyMute.delete(sid);
+    if (earlyMute !== undefined) {
+      slot.serverMuted = earlyMute;
+      slot.serverMutedSid = earlyMute ? sid : undefined;
+    }
+    this.applyMute(slot, false);
     this.applyCover(pub);
-    // A track muted before a rejoin stays muted: the new server session does not know.
-    if (slot.muted) this.signal?.send({ type: 'mute', trackSid: sid, muted: true });
+    // A track the user muted before a rejoin stays muted: the new server session does not know.
+    if (slot.userMuted) this.signal?.send({ type: 'mute', trackSid: sid, muted: true });
     this.emitter.emit('trackPublished', { participant: lp, publication: pub });
+    // A pause the server announced before the answer told us the sid.
+    if (early?.moderation === 'paused' && slot.kind === 'video') this.emitPause(lp, pub, 'paused', pub._moderationPause);
     slot.deferred.resolve(pub);
   }
 
@@ -1464,8 +1537,9 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       restartTimer: undefined,
       deferred: deferred(),
       publication: undefined,
-      muted: false,
+      userMuted: false,
       serverMuted: false,
+      serverMutedSid: undefined,
       carry: [],
       onEnded: undefined,
     };
@@ -1552,14 +1626,21 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     // Sent again after a resume by reconcileOwnTrack, and with the publication of a new session.
     const send = this._state === 'connected';
     const want = muted === true;
-    for (const slot of this.matching(target)) {
-      if (slot.muted === want) continue;
-      slot.muted = want;
+    const slots = this.matching(target);
+    // Only the server lifts its own mute (protocol section 4.5). Refused here,
+    // before anything changes: no media leaves for the round trip to the
+    // server's refusal. Muting is always allowed, also while the server
+    // mutes the track: the user's mute then outlasts the server's.
+    if (!want && slots.some((s) => s.serverMuted)) {
+      throw err('forbidden', 'the server muted this track; only the server can unmute it', { retryable: false });
+    }
+    for (const slot of slots) {
+      if (slot.userMuted === want) continue;
+      slot.userMuted = want;
       // Stop sending as well: the indicator stays on, but no media leaves.
-      slot.mediaTrack.enabled = !want;
+      this.applyMute(slot, true);
       const pub = slot.publication;
       if (!pub) continue; // Sent once the publication is established.
-      pub._muted = want;
       const id = send ? this.signal?.send({ type: 'mute', trackSid: pub.sid, muted: want }) : undefined;
       if (id !== undefined) {
         this.pendingMutes.set(id, { slot, previous: !want });
@@ -1569,8 +1650,47 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
           if (!oldest.done) this.pendingMutes.delete(oldest.value);
         }
       }
-      this.emitter.emit('trackMuted', { participant: this.localParticipant, publication: pub, muted: want });
     }
+  }
+
+  /**
+   * Make a publication of our own send, and report, what the user's and the
+   * server's mutes together call for. `trackMuted` fires when `muted` or
+   * who holds the mute changed (`emit`).
+   */
+  private applyMute(slot: PubSlot, emit: boolean): void {
+    const muted = slot.userMuted || slot.serverMuted;
+    slot.mediaTrack.enabled = !muted;
+    const pub = slot.publication;
+    if (!pub) return;
+    const changed = pub._muted !== muted || pub._mutedByServer !== slot.serverMuted || pub._mutedByPublisher !== slot.userMuted;
+    pub._muted = muted;
+    pub._mutedByServer = slot.serverMuted;
+    pub._mutedByPublisher = slot.userMuted;
+    if (changed && emit) this.emitter.emit('trackMuted', { participant: this.localParticipant, publication: pub, muted });
+  }
+
+  /**
+   * `trackMuted` for a track of our own. Only the server reports our own
+   * tracks, and only when its mute changed (REST); `muted` is the effective
+   * state (protocol section 3.3). So a message while the server's mute of
+   * this very track is in force is its lift, even with `muted: true`: the
+   * server then still holds the publisher's own mute (control.go Mute).
+   */
+  private onOwnTrackMuted(slot: PubSlot, sid: string, muted: boolean): void {
+    const lift = !muted || (slot.serverMuted && slot.serverMutedSid === sid);
+    if (lift) {
+      slot.serverMuted = false;
+      slot.serverMutedSid = undefined;
+      // The server still holds a mute of ours the user has lifted since (a
+      // `mute` lost with a socket and refused while the server muted the
+      // track): what the user chose stands.
+      if (muted && !slot.userMuted) this.signal?.send({ type: 'mute', trackSid: sid, muted: false });
+    } else {
+      slot.serverMuted = true;
+      slot.serverMutedSid = sid;
+    }
+    this.applyMute(slot, true);
   }
 
   // --- capture lifecycle ---------------------------------------------------
@@ -1729,7 +1849,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       this.captureLost(slot, 'restart_failed', toError(e, 'unknown'));
       return;
     }
-    next.enabled = !slot.muted;
+    next.enabled = !(slot.userMuted || slot.serverMuted);
     for (;;) {
       if (gone()) {
         next.stop();
@@ -2033,6 +2153,8 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   private setWireModeration(pub: TrackPublicationImpl, t: WireTrack): void {
     pub._moderation = moderationState(t.moderation);
     pub._moderationAction = pub._moderation === 'flagged' ? moderationAction(t.moderationAction) : undefined;
+    pub._moderationPause =
+      pub._moderation === 'paused' ? moderationPauseOf(t.moderationPause?.reason, t.moderationPause?.resumesAt) : undefined;
     // A `Track` object carries no fail mode: the room's applies.
     pub._failMode = undefined;
     pub._failReason = undefined;
@@ -2087,6 +2209,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     if (status.moderation !== 'flagged') pub._moderationAction = undefined;
     pub._failMode = status.moderation === 'unavailable' ? status.failMode : undefined;
     pub._failReason = status.moderation === 'unavailable' ? status.reason : undefined;
+    pub._moderationPause = status.moderation === 'paused' ? (status.pause ?? { reason: '' }) : undefined;
   }
 
   /**
@@ -2102,48 +2225,63 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     if (!slot || !pub) return;
     const lp = this.localParticipant;
 
-    // Mute. A mute made by the server is the server's to lift; our own is ours to state.
+    // Mute. A mute made by the server is the server's to lift; our own is ours
+    // to state, and is kept apart from the server's.
     const listed = t.muted === true;
-    const setMuted = (muted: boolean): void => {
-      slot.muted = muted;
-      slot.mediaTrack.enabled = !muted;
-      if (pub._muted === muted) return;
-      pub._muted = muted;
-      this.emitter.emit('trackMuted', { participant: lp, publication: pub, muted });
-    };
     if (listed && t.mutedBy === 'server') {
       // As on `trackMuted {muted: true, by: "server"}`.
       slot.serverMuted = true;
-      setMuted(true);
+      slot.serverMutedSid = pub.sid;
+      // The server takes the publisher's own mute while it mutes the track
+      // too; ours may have been lost with the socket. (An unmute cannot be
+      // said now: it is said when the server lifts its mute.)
+      if (slot.userMuted) this.signal?.send({ type: 'mute', trackSid: pub.sid, muted: true });
     } else {
-      // An unknown `mutedBy` counts as `publisher` (section 8).
-      const lifted = slot.serverMuted && !listed;
+      // An unknown `mutedBy` counts as `publisher` (section 8). A server mute
+      // from before the drop was lifted during it.
       slot.serverMuted = false;
-      if (lifted) {
-        // The server had muted us before the drop and unmuted us during it.
-        setMuted(false);
-      } else if (slot.muted !== listed) {
+      slot.serverMutedSid = undefined;
+      if (slot.userMuted !== listed) {
         // Our last `mute` was lost with the socket. What the user chose stands
         // (a reconnect never unmutes): say it again.
-        this.signal?.send({ type: 'mute', trackSid: pub.sid, muted: slot.muted });
+        this.signal?.send({ type: 'mute', trackSid: pub.sid, muted: slot.userMuted });
       }
     }
+    this.applyMute(slot, true);
 
     // Moderation: video only, and only a state this SDK knows.
     const state = t.moderation;
-    if (pub.kind !== 'video' || (state !== 'off' && state !== 'clear' && state !== 'flagged' && state !== 'unavailable')) return;
+    if (
+      pub.kind !== 'video' ||
+      (state !== 'off' && state !== 'clear' && state !== 'flagged' && state !== 'unavailable' && state !== 'paused')
+    ) {
+      return;
+    }
     const action = state === 'flagged' ? moderationAction(t.moderationAction) : undefined;
     // The track's own status: present only while it is unavailable for a reason of its own.
     const own = state === 'unavailable' && typeof t.moderationFailMode === 'string';
     const failMode = own ? failModeOf(t.moderationFailMode) : undefined;
     const reason = own && typeof t.moderationReason === 'string' && t.moderationReason !== '' ? t.moderationReason : undefined;
+    const pause = state === 'paused' ? moderationPauseOf(t.moderationPause?.reason, t.moderationPause?.resumesAt) : undefined;
     const hadOwn = pub._moderation === 'unavailable' && pub._failMode !== undefined;
+    const wasPaused = pub._moderation === 'paused';
+    const pauseChanged =
+      (pause === undefined) !== (pub._moderationPause === undefined) ||
+      (pause !== undefined &&
+        (pause.reason !== pub._moderationPause?.reason || pause.resumesAt?.getTime() !== pub._moderationPause?.resumesAt?.getTime()));
     const changed = pub._moderation !== state || pub._failMode !== failMode || pub._failReason !== reason;
     pub._moderation = state;
     pub._moderationAction = action;
     pub._failMode = failMode;
     pub._failReason = reason;
+    pub._moderationPause = pause;
     this.applyCover(pub);
+    // What the missed `moderation` pause or resume would have said.
+    if (pause !== undefined && (!wasPaused || pauseChanged)) {
+      this.emitPause(lp, pub, 'paused', pause);
+    } else if (wasPaused && state !== 'paused') {
+      this.emitPause(lp, pub, 'resumed', undefined);
+    }
     if (!changed) return;
     // What the missed `trackModerationStatus` would have said. A flag raised
     // or cleared during the gap is on the publication, like for a remote
@@ -2165,6 +2303,24 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         failMode: this._moderationStatus.failMode,
       });
     }
+  }
+
+  /** Raise `moderation` with `state` `paused` or `resumed`. */
+  private emitPause(
+    participant: LocalParticipantImpl | RemoteParticipantImpl,
+    publication: LocalTrackPublicationImpl | RemoteTrackPublicationImpl,
+    state: 'paused' | 'resumed',
+    pause: ModerationPause | undefined,
+    incidentId?: string,
+  ): void {
+    this.emitter.emit('moderation', {
+      participant,
+      publication,
+      state,
+      ...(pause !== undefined ? { reason: pause.reason } : {}),
+      ...(pause?.resumesAt !== undefined ? { resumesAt: pause.resumesAt } : {}),
+      ...(incidentId !== undefined ? { incidentId } : {}),
+    });
   }
 
   private allPublications(): TrackPublicationImpl[] {
@@ -2246,15 +2402,25 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       }
       case 'trackMuted': {
         const found = this.findPublication(m['participantSid'], m['trackSid']);
-        if (!found) return;
         const muted = m['muted'] === true;
+        if (!found) {
+          // Perhaps a new publication of ours whose answer is still being applied.
+          const sid = m['trackSid'];
+          if (typeof sid === 'string' && m['participantSid'] === this.localParticipant?.sid) {
+            this.earlyMute.set(sid, muted);
+            if (this.earlyMute.size > MAX_EARLY_STATUS) {
+              const oldest = this.earlyMute.keys().next();
+              if (!oldest.done) this.earlyMute.delete(oldest.value);
+            }
+          }
+          return;
+        }
         if (found.participant.isLocal) {
           // Only the server reports our own tracks: it muted or unmuted us (REST).
           const slot = this.pubSlots.find((s) => s.publication === found.publication);
           if (slot) {
-            slot.muted = muted;
-            slot.serverMuted = muted;
-            slot.mediaTrack.enabled = !muted;
+            this.onOwnTrackMuted(slot, found.publication.sid, muted);
+            return;
           }
         }
         if (found.publication._muted === muted) return;
@@ -2263,8 +2429,48 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         return;
       }
       case 'moderation': {
-        const found = this.findPublication(m['participantSid'], m['trackSid']);
         const state = m['state'];
+        const incidentId = typeof m['incidentId'] === 'string' && m['incidentId'] !== '' ? m['incidentId'] : undefined;
+        if (state === 'paused' || state === 'resumed') {
+          const sid = m['trackSid'];
+          const pause = state === 'paused' ? moderationPauseOf(m['reason'], m['resumesAt']) : undefined;
+          const found = this.findPublication(m['participantSid'], sid);
+          if (!found) {
+            // A pause of a track of our own whose sid the answer has not told us
+            // yet (section 4.8): kept like an early `trackModerationStatus`.
+            if (typeof sid === 'string' && m['participantSid'] === this.localParticipant.sid) {
+              this.earlyStatus.set(sid, {
+                moderation: state === 'paused' ? 'paused' : 'clear',
+                reason: undefined,
+                failMode: this._moderationStatus.failMode,
+                ...(pause !== undefined ? { pause } : {}),
+              });
+              if (this.earlyStatus.size > MAX_EARLY_STATUS) {
+                const oldest = this.earlyStatus.keys().next();
+                if (!oldest.done) this.earlyStatus.delete(oldest.value);
+              }
+            }
+            return;
+          }
+          const pub = found.publication;
+          if (pub.kind !== 'video') return;
+          if (state === 'resumed' && pub._moderation === 'flagged') {
+            // A flag in force stays until a verdict clears it (section 4.8).
+            pub._moderationPause = undefined;
+            this.emitPause(found.participant, pub, state, undefined, incidentId);
+            return;
+          }
+          pub._moderation = state === 'paused' ? 'paused' : 'clear';
+          pub._moderationAction = undefined;
+          pub._failMode = undefined;
+          pub._failReason = undefined;
+          pub._moderationPause = pause;
+          // No blur and no placeholder for a paused track: the video flows.
+          this.applyCover(pub);
+          this.emitPause(found.participant, pub, state, pause, incidentId);
+          return;
+        }
+        const found = this.findPublication(m['participantSid'], m['trackSid']);
         if (!found || (state !== 'flagged' && state !== 'clear')) return;
         const action = moderationAction(m['action']);
         const pub = found.publication;
@@ -2272,6 +2478,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         pub._moderationAction = state === 'flagged' ? action : undefined;
         pub._failMode = undefined;
         pub._failReason = undefined;
+        pub._moderationPause = undefined;
         this.applyCover(pub);
         this.emitter.emit('moderation', {
           participant: found.participant,
@@ -2279,7 +2486,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
           state,
           category: m['category'] as ModerationCategory,
           action,
-          ...(typeof m['incidentId'] === 'string' && m['incidentId'] !== '' ? { incidentId: m['incidentId'] } : {}),
+          ...(incidentId !== undefined ? { incidentId } : {}),
         });
         return;
       }
@@ -2309,8 +2516,14 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       case 'trackModerationStatus': {
         const moderation = m['moderation'];
         const sid = m['trackSid'];
-        // A state this SDK does not know changes nothing (section 8).
-        if (typeof sid !== 'string' || (moderation !== 'unavailable' && moderation !== 'clear' && moderation !== 'flagged')) return;
+        // A state this SDK does not know changes nothing (section 8). `off`: the
+        // project's settings no longer moderate the track; any cover is lifted.
+        if (
+          typeof sid !== 'string' ||
+          (moderation !== 'unavailable' && moderation !== 'clear' && moderation !== 'flagged' && moderation !== 'off')
+        ) {
+          return;
+        }
         const reason = m['reason'];
         const status: TrackStatus = {
           moderation,
@@ -2336,7 +2549,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
         const event: TrackModerationStatusEvent = {
           participant: found.participant,
           publication: found.publication,
-          moderation: status.moderation,
+          moderation,
           failMode: status.failMode,
           ...(status.reason !== undefined ? { reason: status.reason } : {}),
         };
@@ -2391,12 +2604,9 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
 
   private revertMute(slot: PubSlot, previous: boolean, wire: ErrorMessage): void {
     this.log.warn('the server refused the mute change', { code: wire.code, message: wire.message });
-    const pub = slot.publication;
-    if (!pub || !this.pubSlots.includes(slot) || pub._muted === previous) return;
-    slot.muted = previous;
-    slot.mediaTrack.enabled = !previous;
-    pub._muted = previous;
-    this.emitter.emit('trackMuted', { participant: this.localParticipant, publication: pub, muted: previous });
+    if (!slot.publication || !this.pubSlots.includes(slot) || slot.userMuted === previous) return;
+    slot.userMuted = previous;
+    this.applyMute(slot, true);
   }
 
   private addCandidate(pc: RTCPeerConnection, c: RTCIceCandidateInit): void {
@@ -2409,7 +2619,10 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     if (signal !== this.signal || this._state === 'disconnected') return;
     this.signal = undefined;
     this.log.info(`signaling closed (${info.code})`);
-    const action = classifyClose(info.code);
+    let action = classifyClose(info.code);
+    // After a `kicked` notice the server is done with us, whatever code the
+    // close then carries: the notice's reason says which one it meant.
+    if (info.kicked && action.kind !== 'final') action = classifyClose(closeCodeForKicked(info.kicked.reason));
     if (action.kind === 'final') {
       this.finalize(action.reason, this.closeError(action.reason, info));
       return;
@@ -2476,6 +2689,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     if (!policy) return;
     const stale = (): boolean => id !== this.loopId || this._state !== 'reconnecting';
     const droppedAt = Date.now();
+    this.droppedAt = droppedAt;
     let action = first;
     let retryAfterMs = firstRetryAfterMs;
     // A drained node holds the session state: nothing to resume, ever.
@@ -2527,6 +2741,15 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
           const token = await this.getToken();
           if (stale()) return;
           const claims = decodeToken(token);
+          // A token for another room or identity would join that room as a
+          // new session and publish our tracks there: an error of the
+          // application, which another attempt does not mend.
+          if (claims.room !== this.claims.room || claims.subject !== this.claims.subject) {
+            const mismatch = err('invalid_token', 'getToken returned a token for another room or identity', { retryable: false });
+            this.log.error(mismatch.message);
+            this.finalize('unauthorized', mismatch);
+            return;
+          }
           // The node in use accepts any token of its region; only another region moves the room.
           if ((this.rtcUrl !== undefined && this.rtcUrl !== '') || claims.region !== this.claims.region) {
             const home: Endpoint = { url: resolveUrl(claims, this.rtcUrl), via: 'home' };

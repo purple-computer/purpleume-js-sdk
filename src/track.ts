@@ -1,6 +1,7 @@
 import type {
   ModerationAction,
   ModerationFailMode,
+  ModerationPause,
   TrackKind,
   TrackLayer,
   TrackModerationState,
@@ -20,6 +21,17 @@ export interface TrackHost {
   /** `element.play()` was refused (autoplay policy). */
   playbackBlocked(track: TrackImpl, element: HTMLMediaElement, error: unknown): void;
 }
+
+/**
+ * Which track of each kind an element renders. An element shows one video
+ * (and plays one audio) track: attaching another one of the same kind takes
+ * the element from the track that had it, as `detach` would.
+ * Otherwise the old track would keep the element in its list, its cover
+ * changes would paint over the new track (a cleared flag taking a blur off
+ * the new track's video), its later `detach` would unbind the new track, and
+ * adaptive stream would count the element for the old track.
+ */
+const renderedBy = new WeakMap<object, Partial<Record<TrackKind, TrackImpl>>>();
 
 /** A playable track (public `Track`). */
 export class TrackImpl {
@@ -54,9 +66,12 @@ export class TrackImpl {
   attach(element?: HTMLMediaElement): HTMLMediaElement {
     const el = element ?? createTarget(this.kind === 'audio' ? 'audio' : 'video');
     if (this.elements.includes(el)) return el;
+    const previous = renderedBy.get(el)?.[this.kind];
+    if (previous && previous !== this) previous.detach(el);
     try {
       bindMedia(el, this.media, this.local);
       this.elements.push(el);
+      this.own(el);
       this.paint(el);
       this.notify('elementAttached', el);
       this.play(el);
@@ -77,6 +92,7 @@ export class TrackImpl {
       }
       const i = this.elements.indexOf(el);
       if (i >= 0) this.elements.splice(i, 1);
+      this.disown(el);
       this.notify('elementDetached', el);
     }
     return targets;
@@ -100,7 +116,10 @@ export class TrackImpl {
    */
   _releaseElements(): HTMLMediaElement[] {
     const els = this.elements.splice(0);
-    for (const el of els) this.unpaint(el);
+    for (const el of els) {
+      this.unpaint(el);
+      this.disown(el);
+    }
     return els;
   }
 
@@ -108,7 +127,11 @@ export class TrackImpl {
   _adoptElements(els: readonly HTMLMediaElement[]): void {
     for (const el of els) {
       if (this.elements.includes(el)) continue;
+      // Attached to another track since it was released: that one has it.
+      const holder = renderedBy.get(el)?.[this.kind];
+      if (holder && holder !== this) continue;
       this.elements.push(el);
+      this.own(el);
       this.paint(el);
     }
   }
@@ -152,6 +175,17 @@ export class TrackImpl {
     }
   }
 
+  private own(el: HTMLMediaElement): void {
+    const byKind = renderedBy.get(el) ?? {};
+    byKind[this.kind] = this;
+    renderedBy.set(el, byKind);
+  }
+
+  private disown(el: HTMLMediaElement): void {
+    const byKind = renderedBy.get(el);
+    if (byKind?.[this.kind] === this) delete byKind[this.kind];
+  }
+
   /** Show the current cover on `el`. */
   private paint(el: HTMLMediaElement): void {
     paint(el, this.cover, this.savedFilter);
@@ -179,6 +213,8 @@ export abstract class TrackPublicationImpl {
   _failMode: ModerationFailMode | undefined;
   /** @internal The reason that came with `_failMode`, when the server gave one. */
   _failReason: string | undefined;
+  /** @internal Set exactly while `_moderation` is `paused`. */
+  _moderationPause: ModerationPause | undefined;
 
   /** @internal */
   protected constructor(
@@ -193,6 +229,10 @@ export abstract class TrackPublicationImpl {
 
   get moderation(): TrackModerationState {
     return this._moderation;
+  }
+
+  get moderationPause(): ModerationPause | undefined {
+    return this._moderationPause;
   }
 
   get layers(): readonly TrackLayer[] | undefined {
@@ -213,12 +253,19 @@ export abstract class TrackPublicationImpl {
       return this._moderationAction === 'blur' ? 'blur' : this._moderationAction === 'block' ? 'placeholder' : 'none';
     }
     if (this._moderation === 'unavailable') return (this._failMode ?? roomFailMode) === 'closed' ? 'placeholder' : 'none';
+    // `paused`: nothing to conceal; with fail mode `closed` the server
+    // withholds the video itself (section 4.8).
     return 'none';
   }
 }
 
 /** A track published by the local participant (public `LocalTrackPublication`). */
 export class LocalTrackPublicationImpl extends TrackPublicationImpl {
+  /** @internal */
+  _mutedByServer = false;
+  /** @internal */
+  _mutedByPublisher = false;
+
   /** @internal */
   constructor(
     sid: string,
@@ -227,6 +274,14 @@ export class LocalTrackPublicationImpl extends TrackPublicationImpl {
     readonly track: TrackImpl,
   ) {
     super(sid, kind, source);
+  }
+
+  get mutedByServer(): boolean {
+    return this._mutedByServer;
+  }
+
+  get mutedByPublisher(): boolean {
+    return this._mutedByPublisher;
   }
 }
 

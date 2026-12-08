@@ -86,6 +86,11 @@ export class SignalingConnection {
     for (const m of this.backlog.splice(0)) listener(m);
   }
 
+  /** `join` (always the first message) was sent on this connection. */
+  get joinSent(): boolean {
+    return this.nextId > 1;
+  }
+
   /** True between a successful `open` and the close. */
   get isOpen(): boolean {
     return this.opened && !this.done;
@@ -248,7 +253,7 @@ export class SignalingConnection {
    */
   leave(): void {
     // `join` must be the first message; before it there is no session to leave.
-    if (this.nextId > 1) this.send({ type: 'leave' });
+    if (this.joinSent) this.send({ type: 'leave' });
     this.close();
   }
 

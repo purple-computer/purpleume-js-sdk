@@ -37,7 +37,8 @@ export interface IncomingMessage {
 
 export interface MessageHandlers {
   message(message: IncomingMessage): void;
-  state(state: MessagesState): void;
+  /** `lost`: messages for this client were dropped (close `4413`, docs/data.md 6). */
+  state(state: MessagesState, lost: boolean): void;
   /** Whether the page is in the background. */
   hidden(): boolean;
 }
@@ -320,7 +321,8 @@ export class MessageConnection {
     this.drop(close ? 1000 : undefined);
     if (stable) this.attempt = 0;
     if (retries(code)) {
-      this.setState('connecting');
+      // 4413: too much was waiting for us and the server dropped it (docs/data.md 6, 7).
+      this.setState('connecting', code === 4413);
       this.retry();
     } else {
       // The next `joined` brings a new ticket, or the call is ending.
@@ -364,9 +366,9 @@ export class MessageConnection {
     }
   }
 
-  private setState(state: MessagesState): void {
+  private setState(state: MessagesState, lost = false): void {
     if (this._state === state || this.stopped) return;
     this._state = state;
-    this.handlers.state(state);
+    this.handlers.state(state, lost);
   }
 }

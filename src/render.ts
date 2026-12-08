@@ -3,7 +3,7 @@
  * `<audio>` or `<video>` element.
  *
  * This file is the browser implementation. A build for another runtime (the
- * React Native SDK, docs/internal/plans/react-native-sdk.md) replaces this
+ * React Native SDK, @purpleume/react-native) replaces this
  * module as a whole with its own file exporting the same names, where a
  * target is that runtime's view. `track.ts` keeps the list of targets and the
  * cover; this module only touches the targets themselves.

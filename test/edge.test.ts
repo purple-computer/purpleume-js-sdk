@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Room } from '../src/index.js';
 import type { ConnectOptions, RegionInfo, RttResult } from '../src/index.js';
 import { chooseEndpoint, edgeDeps, resetEdgeCache } from '../src/edge.js';
+import { rankEdges } from '../src/placement.js';
 import { parseServerLoad, parseServerTiming } from '../src/rtt.js';
 import { FakeWebSocket, flush, installFakes, makeToken, type Fakes } from './fakes.js';
 
@@ -16,7 +17,11 @@ const E2 = 'wss://sjc-e2.rtc.purpleume.com/rtc?v=1';
 const C1 = HOME;
 const C2 = 'wss://ams.rtc.purpleume.com/rtc?v=1';
 
+/** A node listed with a plain (unencrypted) signaling URL. */
+const PLAIN = 'ws://sjc-p1.rtc.purpleume.com/rtc?v=1';
+
 const PING: Record<string, string> = {
+  [PLAIN]: 'http://sjc-p1.rtc.purpleume.com/ping',
   [HOME]: 'https://sjc.rtc.purpleume.com/ping',
   [E1]: 'https://sjc-e1.rtc.purpleume.com/ping',
   [E2]: 'https://sjc-e2.rtc.purpleume.com/ping',
@@ -163,6 +168,78 @@ describe('chooseEndpoint', () => {
     mockNetwork({ [HOME]: { rttMs: 10 }, [E1]: { rttMs: 5 }, [E2]: { rttMs: 30 } });
     expect(urls(await choose([E1]))).toEqual([E2, HOME]);
     expect(urls(await choose([HOME]))).toEqual([E1, E2, HOME]);
+  });
+});
+
+describe('chooseEndpoint and the room placement inside a location', () => {
+  /** E1 and E2 in one location (`pop`), the home elsewhere. */
+  function oneLocation(): RegionInfo {
+    const r = region();
+    return { ...r, edges: r.edges.map((e) => ({ ...e, pop: 'nrt' })) };
+  }
+  const forRoom = (room: string) => chooseEndpoint('sjc', { homeUrl: HOME, room });
+  const edgeOf = (room: string) => rankEdges([{ id: 'sjc-e1', pop: 'nrt', score: 0 }, { id: 'sjc-e2', pop: 'nrt', score: 0 }], room)[0]!.id;
+  // Two rooms that the weights send to different edges.
+  let roomA = '';
+  let roomB = '';
+  for (let i = 0; roomA === '' || roomB === ''; i++) {
+    if (edgeOf(`r${i}`) === 'sjc-e1' && roomA === '') roomA = `r${i}`;
+    if (edgeOf(`r${i}`) === 'sjc-e2' && roomB === '') roomB = `r${i}`;
+  }
+
+  it('sends the participants of a room to the same edge of a location, whatever the RTT', async () => {
+    mockNetwork({ [E1]: { rttMs: 12 }, [E2]: { rttMs: 11 } }, [oneLocation()]);
+    expect(urls(await forRoom(roomA))).toEqual([E1, E2, HOME]);
+    resetEdgeCache();
+    mockNetwork({ [E1]: { rttMs: 11 }, [E2]: { rttMs: 14, load: 3 } }, [oneLocation()]);
+    expect(urls(await forRoom(roomA))).toEqual([E1, E2, HOME]);
+    expect(urls(await forRoom(roomB))).toEqual([E2, E1, HOME]);
+  });
+
+  it('orders a remembered decision for each room', async () => {
+    const net = mockNetwork({ [E1]: { rttMs: 12 }, [E2]: { rttMs: 11 } }, [oneLocation()]);
+    expect(urls(await forRoom(roomA))[0]).toBe(E1);
+    expect(urls(await forRoom(roomB))[0]).toBe(E2);
+    expect(net.measure).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves the room's edge when it is overloaded, and keeps the score order without a room or a location", async () => {
+    mockNetwork({ [E1]: { rttMs: 12, load: 95 }, [E2]: { rttMs: 11 } }, [oneLocation()]);
+    expect(urls(await forRoom(roomA))).toEqual([E2, HOME]);
+    resetEdgeCache();
+    mockNetwork({ [E1]: { rttMs: 12 }, [E2]: { rttMs: 11 } }, [oneLocation()]);
+    expect(urls(await choose())).toEqual([E2, E1, HOME]);
+    resetEdgeCache();
+    mockNetwork({ [E1]: { rttMs: 12 }, [E2]: { rttMs: 11 } });
+    expect(urls(await forRoom(roomA))).toEqual([E2, E1, HOME]);
+  });
+});
+
+describe('chooseEndpoint and plain nodes', () => {
+  /** The sjc entry with every URL plain: its own, an edge listed as http://, a core. */
+  function plainRegion(): RegionInfo {
+    const r = region([E1]);
+    return {
+      ...r,
+      rtcUrl: 'http://sjc-home.rtc.purpleume.com',
+      edges: [...r.edges, { id: 'sjc-p1', name: 'Plain', rtcUrl: 'http://sjc-p1.rtc.purpleume.com/rtc', pingUrl: PING[PLAIN]! }],
+      cores: [{ id: 'ams', name: 'Amsterdam', status: 'available', rtcUrl: 'ws://ams.rtc.purpleume.com', pingUrl: PING[C2]! }],
+    };
+  }
+
+  it('a list fetched over https sends the SDK only to wss:// nodes; a plain home gives way to the token region', async () => {
+    const net = mockNetwork({ [E1]: { rttMs: 50 }, [PLAIN]: { rttMs: 5 }, [C2]: { rttMs: 1 } }, [plainRegion()]);
+    const list = await choose();
+    // The join carries the token: never over a plain socket the list pointed at.
+    expect(urls(list)).toEqual([E1, HOME]);
+    expect(net.measured).not.toContain(PING[PLAIN]);
+    expect(net.measured).not.toContain(PING[C2]);
+  });
+
+  it('a list fetched over plain http (a local server) may name plain nodes', async () => {
+    mockNetwork({ [E1]: { rttMs: 50 }, [PLAIN]: { rttMs: 5 } }, [plainRegion()]);
+    const list = await chooseEndpoint('sjc', { homeUrl: HOME, apiUrl: 'http://localhost:8080' });
+    expect(urls(list)).toEqual([PLAIN, E1, 'ws://sjc-home.rtc.purpleume.com/rtc?v=1']);
   });
 });
 
@@ -452,7 +529,7 @@ describe('Room.connect with edges', () => {
     expect(net.measured.length).toBe(before);
   });
 
-  it('leaves an edge that cannot be reached after three attempts in a row, still asking to resume (O3 W3)', async () => {
+  it('leaves an edge that cannot be reached after three attempts in a row, still asking to resume', async () => {
     mockNetwork({ [HOME]: { rttMs: 120 }, [E1]: { rttMs: 20 }, [E2]: { rttMs: 60 } });
     const room = await connect();
     const sid = room.localParticipant.sid;
@@ -500,7 +577,7 @@ describe('Room.connect with edges', () => {
     expect(new Set(opened)).toEqual(new Set([E1]));
   });
 
-  it('token_in_use on the first connect: waits retryAfter on the same node instead of trying the next (O3 W10)', async () => {
+  it('token_in_use on the first connect: waits retryAfter on the same node instead of trying the next', async () => {
     mockNetwork({ [HOME]: { rttMs: 120 }, [E1]: { rttMs: 20 }, [E2]: { rttMs: 60 } });
     let n = 0;
     f.server.intercept = (conn, m) => {

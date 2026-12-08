@@ -9,7 +9,7 @@ No runtime dependencies. Ships ESM, CommonJS and TypeScript declarations.
 npm install @purpleume/rtc
 ```
 
-Preview release (`0.1.0-beta.2`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0-beta.3`) during beta testing: the API can still change between preview versions.
 The first published version already supports the region `global`.
 
 ## Minimal example
@@ -154,7 +154,10 @@ and load it directly:
   (about 1.5 s at most), then connects to the edge with the best score:
   median round-trip time plus 0.5 ms per percent of the load the node
   reports (`Server-Timing: load;dur=<percent>`); edges at 90 % load or more
-  are avoided. Only when no edge answers does it connect to the core with
+  are avoided. Edges in the same location (`pop`) count as one place, and
+  inside it every participant of a room connects to the same edge, chosen
+  from the room name, so a room is not split over the edges of one
+  location. Only when no edge answers does it connect to the core with
   the lowest round-trip time, and when no core answers either (or the
   server lists none) to the region's URL. A node that cannot be reached or
   says it is unavailable before the room is joined (close `1012`, `1013`,
@@ -172,7 +175,11 @@ and load it directly:
   without the draining node. `room.connectionInfo` says where the room is
   (`{ url, via: 'edge' | 'core' | 'home', edgeId?, coreId?, rttMs? }`).
   `{ edge: 'off' }` always uses the region's URL, and an explicit `rtcUrl`
-  wins over both. `apiUrl` sets the REST API used for the lookup.
+  wins over both. `apiUrl` sets the REST API used for the lookup. The join
+  carries the token, so from a list fetched over `https://` only `wss://`
+  nodes are used: a plain one is left out, and a plain region URL gives way
+  to the one derived from the token. Only an `apiUrl` of plain `http://` (a
+  local development server) may lead to plain nodes.
 - **Reconnection.** After a network drop the room goes to `reconnecting` and
   the SDK retries with exponential backoff and full jitter (at least 10
   attempts, and by default on until a minute after the server's 60-second
@@ -185,11 +192,14 @@ and load it directly:
   `unpublish` work while `reconnecting`: they take effect at once and reach
   the server on the new connection.
   Removal by the server (`kicked`, `room_closed`, `replaced`, `forbidden`,
-  `unauthorized` without `getToken`) is final and never retried.
+  `unauthorized` without `getToken`) is final and never retried. Once the
+  server has said `kicked`, a close that would otherwise be retried (the
+  socket dropping before the close frame, `1006`) ends the room the same way,
+  with the reason the notice gave.
   When the server said why (since `0.1.0-beta.2`), `disconnected.error` is a
   `PurpleumeError` with `code: 'forbidden'`, the server's message and
   `reason`: `kicked`, `banned` or `moderation` for the disconnect reason
-  `kicked`; `account_suspended` or `free_allowance_exhausted` for `forbidden`.
+  `kicked`; `account_suspended`, `free_allowance_exhausted` or `spending_limit` for `forbidden`.
   `participantLeft.reason` says why someone else left (`left`, `kicked`,
   `banned`, `moderation`, `replaced`, `timeout`, ...; `reconnect` when the
   SDK only noticed on a reconnect, and the participant may come back).
@@ -198,6 +208,19 @@ and load it directly:
   track that stopped being analysed (or is analysed again) fires
   `trackModerationStatus`, and previews are blurred or blacked out
   accordingly. Your own mute always stands: a reconnect never unmutes you.
+- **Mute by the server.** When the server mutes one of your tracks (the REST
+  API, for example a host), `publication.mutedByServer` is true and only the
+  server can lift it: `setMuted(pub, false)` rejects with `forbidden` and
+  nothing is sent meanwhile. Your own mute is kept apart
+  (`publication.mutedByPublisher`): you can mute a track the server muted, and
+  it then stays muted after the server lifts its mute. `trackMuted` fires when
+  either changes.
+- **getToken.** It must return a token for the same room and identity. A token
+  for another one ends the room (`disconnected` with reason `unauthorized`,
+  error code `invalid_token`) instead of joining that room.
+- **Messages lost.** `messagesState` carries `lost: true` with `connecting`
+  when the server let go of the messages connection because this client did
+  not keep up: messages for it were dropped.
 - **Limits.** `limitExceeded.limit` and `PurpleumeError.limit` carry the
   identifier the server names (`publish_tracks`, `subscribe_tracks`,
   `room_participants`, `project_participants`, `region_capacity`,
@@ -221,9 +244,27 @@ and load it directly:
   yourself; the blackout of a withheld track stays on regardless, so an
   element never keeps showing video the server stopped forwarding. Events:
   `moderation`, `moderationStatus` (the room) and
-  `trackModerationStatus` (one track, with a `reason`). `moderation.incidentId`
+  `trackModerationStatus` (one track, with a `reason`). `trackModerationStatus`
+  with `moderation: 'off'` says a change of the project's settings no longer
+  moderates the track: `publication.moderation` is `'off'` and any blur or
+  blackout is lifted. `moderation.incidentId`
   (since `0.1.0-beta.2`) is the incident's id in the REST API and webhooks,
   when the server recorded one.
+  When the account's moderation is paused (the Free plan's monthly
+  moderation minutes or its free allowance are used up, or the sign-up is
+  under review), each moderated video track gets `moderation` with
+  `state: 'paused'`, a `reason` (`'quota'`, `'review'`; treat others as
+  opaque) and, when known, `resumesAt` (a `Date`); `category` and `action`
+  are absent. `publication.moderation` is then `'paused'` and
+  `publication.moderationPause` holds `{ reason, resumesAt? }`. No video is
+  analysed: with fail mode `open` it keeps flowing, with `closed` the server
+  holds back video that has not been analysed. The SDK shows no blur and no
+  blackout, and `moderationStatus` does not change a paused track. What to do
+  with unanalysed video is your choice (hold it back from public view, show a
+  notice).
+  `state: 'resumed'` ends the pause: `publication.moderation` is `'clear'`.
+  A participant who joins during a pause sees `'paused'` on the publications
+  without an event.
   `room.moderationStatus.processedIn` is the region analysing the frames (it
   can differ from the room's region; a change while available is a
   fail-over), `room.localParticipant.videoModerated` whether your video is
@@ -248,13 +289,14 @@ listed here. Web names are the reference.
 | Publish microphone | `localParticipant.publishMicrophone(options)` | `localParticipant.publishMicrophone(MicrophoneOptions)` | preview — unverified |
 | Publish screen | `localParticipant.publishScreen(options)` (browser picker) | `localParticipant.publishScreen(consentIntent, ScreenOptions)` | preview — unverified |
 | Unpublish, mute | `unpublish(pub \| source)`, `setMuted(pub \| source, muted)` | the same | preview — unverified |
+| Who muted your track | `localPublication.mutedByServer`, `mutedByPublisher` (`muted` is either); `setMuted(..., false)` rejects with `forbidden` while the server mutes the track | the same names; `FORBIDDEN` | the same names; `forbidden` |
 | Subscribe | `publication.subscribe()` / `unsubscribe()`; option `autoSubscribe`; events `trackSubscribed` / `trackUnsubscribed` | the same; `RoomEvent.TrackSubscribed` / `TrackUnsubscribed` | preview — unverified |
 | setQuality | `publication.setQuality('low' \| 'medium' \| 'high' \| 'auto')`, `publication.quality` | `publication.setQuality(VideoQuality.LOW)` (suspend), `publication.quality` | preview — unverified |
 | setPriority | `publication.setPriority(n)`, `publication.priority` | `publication.setPriority(n)` (suspend), `publication.priority` | preview — unverified |
 | Paused | `publication.paused`; events `trackPaused` / `trackResumed` `{participant, publication, reason}` | `publication.paused`; `RoomEvent.TrackPaused` / `TrackResumed(participant, publication, reason)` | preview — unverified |
 | Layers | `publication.layers`: `TrackLayer[] \| undefined` (`{rid, width?, height?}`), local and remote | `publication.layers`: `List<TrackLayer>?`, local and remote | preview — unverified |
-| Moderation events | `moderation`, `moderationStatus`, `trackModerationStatus` | `RoomEvent.Moderation`, `ModerationStatus`, `TrackModerationStatus` | preview — unverified |
-| Moderation state | `room.moderationStatus` (`available`, `failMode`, `processedIn`), `localParticipant.videoModerated`, `localParticipant.unmoderatedReason`, `publication.moderation`; option `moderation.autoBlur` (the blur only: the placeholder for withheld video is always applied) | the same names; `ModerationOptions(autoBlur)`, the same rule | preview — unverified |
+| Moderation events | `moderation` (`state`: `flagged`, `clear`, `paused`, `resumed`; `reason` and `resumesAt` on `paused`), `moderationStatus`, `trackModerationStatus` | `RoomEvent.Moderation`, `ModerationStatus`, `TrackModerationStatus` | preview — unverified |
+| Moderation state | `room.moderationStatus` (`available`, `failMode`, `processedIn`), `localParticipant.videoModerated`, `localParticipant.unmoderatedReason`, `publication.moderation` (`'paused'` while the account's moderation is paused), `publication.moderationPause`; option `moderation.autoBlur` (the blur only: the placeholder for withheld video is always applied) | the same names; `ModerationOptions(autoBlur)`, the same rule | preview — unverified |
 | Errors | `PurpleumeError`: `code`, `retryable`, `retryAfterMs`, `reason`, `limit` | `PurpleumeException`: `code`, `retryable`, `retryAfterMs`, `reason`, `limit` | preview — unverified |
 | Limits | event `limitExceeded` `{limit, message}`; `PurpleumeError.limit` on the refused call (`publish_tracks`, `subscribe_tracks`, `room_participants`, `project_participants`, `region_capacity`, or a value the SDK does not know) | `RoomEvent.LimitExceeded(limit, message)`; `PurpleumeException.limit` | preview — unverified |
 | Rendering | `track.attach()` / `attach(element)` / `detach()`, `track.attachedElements` | `track.attach(SurfaceViewRenderer \| TextureViewRenderer)` / `detach()`, `track.attachedRenderers` | preview — unverified |

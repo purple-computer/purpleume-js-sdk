@@ -12,6 +12,8 @@ export interface WireTrack {
   muted: boolean;
   moderation: string;
   moderationAction?: string;
+  /** Present while `moderation` is `paused` (section 4.8 "Paused moderation"). */
+  moderationPause?: { reason?: unknown; resumesAt?: unknown };
   /** Simulcast layers, lowest first (section 4.10). Absent for a single encoding. */
   layers?: { rid: string; width?: number; height?: number }[];
 }

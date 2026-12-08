@@ -197,11 +197,23 @@ describe('a lost message connection', () => {
     expect(data()).toHaveLength(2);
     expect(room.messagesState).toBe('open');
     expect(seen).toEqual([
-      ['messagesState', { state: 'connecting' }],
+      // 4413 too_slow: messages were dropped, and the application is told (docs/data.md 6).
+      ['messagesState', { state: 'connecting', lost: true }],
       ['messagesState', { state: 'open' }],
     ]);
     expect(rtc()).toHaveLength(1);
     expect(rtc()[0]!.open).toBe(true);
+  });
+
+  it('says nothing was lost for certain when the connection just dropped', async () => {
+    const room = await connect();
+    const seen = record(room, 'messagesState');
+    data()[0]!.close(1006);
+    await flush();
+    expect(seen).toEqual([['messagesState', { state: 'connecting' }]]);
+    await vi.advanceTimersByTimeAsync(250);
+    await flush();
+    expect(room.messagesState).toBe('open');
   });
 
   it('backs off up to 30 s for as long as the call lasts', async () => {

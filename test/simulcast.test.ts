@@ -1012,6 +1012,28 @@ describe('adaptive stream', () => {
     expect(FakeIntersectionObserver.instances[2]!.disconnected).toBe(true);
   });
 
+  it('follows an element attached to another track without a detach', async () => {
+    f.enableObservers();
+    const room = await connect();
+    const el = element();
+    camera(room, 7).track!.attach(el);
+    room.autoPrioritizeVisible({ debounceMs: 0, pixelRatio: 1 });
+    const io = FakeIntersectionObserver.instances[0]!;
+    io.report(el, 1, 900);
+    await settle(0);
+    // Now it shows user 8's camera, small: user 8's track is the one shown small, user 7's is not watched any more.
+    camera(room, 8).track!.attach(el);
+    expect(io.observed.has(el)).toBe(true);
+    const from = qualities().length;
+    io.report(el, 1, 120);
+    await settle(0);
+    expect(qualities(from)).toContainEqual(['1', 'low']);
+    expect(qualities(from)).not.toContainEqual(['0', 'low']);
+    // Detaching the old track later does not stop watching the element for the new one.
+    camera(room, 7).track!.detach();
+    expect(io.observed.has(el)).toBe(true);
+  });
+
   it('can be switched on with the adaptiveStream connect option', async () => {
     f.enableObservers();
     const room = await connect({ adaptiveStream: { debounceMs: 0, pixelRatio: 1 } });

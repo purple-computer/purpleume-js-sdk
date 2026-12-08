@@ -41,20 +41,50 @@ export type ModerationCategory = 'sexual' | 'violence' | 'dangerous';
  */
 export type ModerationAction = 'notify' | 'blur' | 'block' | 'disconnect';
 
-/** Whether a track is currently flagged. */
-export type ModerationState = 'flagged' | 'clear';
+/**
+ * State a `moderation` event reports.
+ *
+ * - `flagged` / `clear`: a verdict on the track.
+ * - `paused`: the account's moderation is paused (the Free plan's monthly
+ *   moderation minutes or its free allowance are used up, or the sign-up is
+ *   under review). No video is analysed; with fail mode `open` it keeps
+ *   flowing, with `closed` the server withholds it.
+ * - `resumed`: the pause ended; the track is analysed again and its
+ *   {@link TrackPublication.moderation} is `clear`.
+ */
+export type ModerationState = 'flagged' | 'clear' | 'paused' | 'resumed';
 
 /**
  * Moderation state of a publication.
  *
- * - `off`: the track is not moderated (audio, or moderation disabled).
+ * - `off`: the track is not moderated (audio, moderation disabled, or the
+ *   project's settings stopped moderating it: `trackModerationStatus`).
  * - `clear` / `flagged`: latest verdict.
  * - `unavailable`: the track is not being analysed: moderation is down for
  *   the room (`moderationStatus`), or this one track cannot be analysed
  *   (`trackModerationStatus`). With fail mode `closed` the server withholds
  *   the track meanwhile.
+ * - `paused`: the account's moderation is paused (see
+ *   {@link TrackPublication.moderationPause}). The track is not analysed:
+ *   with fail mode `open` it flows, with `closed` the server withholds it.
+ *   The SDK shows no blur and no placeholder.
  */
-export type TrackModerationState = 'off' | 'clear' | 'flagged' | 'unavailable';
+export type TrackModerationState = 'off' | 'clear' | 'flagged' | 'unavailable' | 'paused';
+
+/**
+ * Why the account's moderation is paused, and when it ends, while a
+ * publication's {@link TrackPublication.moderation} is `paused`.
+ */
+export interface ModerationPause {
+  /**
+   * `"quota"`: the Free plan's moderation minutes for this billing period, or
+   * the free allowance, are used up. `"review"`: the account's sign-up is
+   * under review. Treat unknown values as opaque.
+   */
+  readonly reason: string;
+  /** When moderation resumes by itself (the next billing period), when known. Usually set with `"quota"`. */
+  readonly resumesAt?: Date;
+}
 
 /**
  * What happens to moderated video while moderation is unavailable.
@@ -198,6 +228,7 @@ export type PurpleumeErrorReason =
   | 'moderation'
   | 'account_suspended'
   | 'free_allowance_exhausted'
+  | 'spending_limit'
   | (string & {});
 
 /**
@@ -247,7 +278,9 @@ export declare class PurpleumeError extends Error {
    * removal notice: `"kicked"`, `"banned"` or `"moderation"` (reason
    * `kicked`, close 4000), `"account_suspended"` or
    * `"free_allowance_exhausted"` (reason `forbidden`, close 4403). Since
-   * `0.1.0-beta.2`. Treat unknown values as opaque.
+   * `0.1.0-beta.2`. `"spending_limit"` (reason `forbidden`, close 4403: the
+   * account's spending limit was reached and its rooms were closed) from
+   * servers since 2026-12. Treat unknown values as opaque.
    */
   readonly reason?: PurpleumeErrorReason;
   /**
@@ -411,7 +444,9 @@ export interface ConnectOptions {
    * Called when the SDK needs a fresh connection token: on reconnection after the
    * original token has expired, and after a server restart. Return a token for the
    * same room and identity (fetch it from your server). Without it, a session that
-   * outlives its token cannot reconnect and ends with `unauthorized`.
+   * outlives its token cannot reconnect and ends with `unauthorized`. A token for
+   * another room or identity ends the room too: `disconnected` with reason
+   * `unauthorized` and error code `invalid_token`.
    */
   getToken?: () => string | Promise<string>;
   /** Reconnection policy, or `false` to disable reconnection. Default: enabled with the {@link ReconnectPolicy} defaults. */
@@ -584,6 +619,11 @@ export declare abstract class TrackPublication {
   /** Current moderation state of the track. */
   readonly moderation: TrackModerationState;
   /**
+   * Why moderation is paused and when it resumes: set exactly while
+   * {@link TrackPublication.moderation} is `paused`, `undefined` otherwise.
+   */
+  readonly moderationPause: ModerationPause | undefined;
+  /**
    * The simulcast layers of a video track, lowest resolution first.
    * `undefined` for audio and for video sent as a single encoding.
    */
@@ -597,6 +637,21 @@ export declare class LocalTrackPublication extends TrackPublication {
   private constructor();
   /** The local track. Attach it for a self-view. */
   readonly track: Track;
+  /**
+   * True while the server has muted the track (the REST API, for example a
+   * host muting a participant). Only the server can lift it:
+   * {@link LocalParticipant.setMuted | setMuted(false)} rejects with code
+   * `forbidden` meanwhile. `muted` is true as well.
+   */
+  readonly mutedByServer: boolean;
+  /**
+   * True while you have muted the track yourself
+   * ({@link LocalParticipant.setMuted}). Kept apart from
+   * {@link LocalTrackPublication.mutedByServer}: you can mute a track the
+   * server has muted, and it stays muted when the server lifts its mute.
+   * `muted` is `mutedByPublisher || mutedByServer`.
+   */
+  readonly mutedByPublisher: boolean;
 }
 
 /** A track published by a remote participant. */
@@ -823,7 +878,13 @@ export declare class LocalParticipant extends Participant {
    * Works while `reconnecting` too: no media leaves from then on, `trackMuted`
    * fires, and the server is told on the new connection.
    *
+   * Your mute is your own ({@link LocalTrackPublication.mutedByPublisher}):
+   * muting works while the server has muted the track too, and the track
+   * then stays muted when the server lifts its mute, until you unmute it.
+   *
    * @throws {@link PurpleumeError} `not_connected` while connecting or after disconnecting.
+   * @throws {@link PurpleumeError} `forbidden` when unmuting a track the server
+   *   has muted ({@link LocalTrackPublication.mutedByServer}); nothing changes.
    */
   setMuted(target: LocalTrackPublication | TrackSource, muted: boolean): Promise<void>;
 }
@@ -892,7 +953,12 @@ export interface TrackSubscriptionEvent {
   readonly track: Track;
 }
 
-/** Payload of `trackMuted`. Fires on mute and on unmute, for local and remote publications. */
+/**
+ * Payload of `trackMuted`. Fires on mute and on unmute, for local and remote
+ * publications. For your own publications it also fires when who holds the
+ * mute changes ({@link LocalTrackPublication.mutedByServer},
+ * {@link LocalTrackPublication.mutedByPublisher}) while `muted` stays the same.
+ */
 export interface TrackMutedEvent {
   readonly participant: LocalParticipant | RemoteParticipant;
   readonly publication: LocalTrackPublication | RemoteTrackPublication;
@@ -901,7 +967,14 @@ export interface TrackMutedEvent {
 }
 
 /**
- * Payload of `moderation`: a video track was flagged, or a flag cleared.
+ * Payload of `moderation`: a video track was flagged, or a flag cleared
+ * ({@link ModerationVerdictEvent}); or the account's moderation was paused or
+ * resumed ({@link ModerationPauseEvent}). Narrow on `state`.
+ */
+export type ModerationEvent = ModerationVerdictEvent | ModerationPauseEvent;
+
+/**
+ * A `moderation` event with `state` `flagged` or `clear`.
  *
  * - `notify`: nothing else happens.
  * - `blur`: with `autoBlur` (default) the SDK blurs every element attached
@@ -912,10 +985,10 @@ export interface TrackMutedEvent {
  *
  * The participant may be you: your own tracks are moderated too.
  */
-export interface ModerationEvent {
+export interface ModerationVerdictEvent {
   readonly participant: LocalParticipant | RemoteParticipant;
   readonly publication: LocalTrackPublication | RemoteTrackPublication;
-  readonly state: ModerationState;
+  readonly state: 'flagged' | 'clear';
   /** Category that was flagged (on `clear`: the category that cleared). */
   readonly category: ModerationCategory;
   /** Action configured for the category. */
@@ -924,6 +997,39 @@ export interface ModerationEvent {
    * Id of the moderation incident, when the server recorded one: the same
    * id the REST API and webhooks use. Since `0.1.0-beta.2`.
    */
+  readonly incidentId?: string;
+  /** Only on `paused`. */
+  readonly reason?: undefined;
+  /** Only on `paused`. */
+  readonly resumesAt?: undefined;
+}
+
+/**
+ * A `moderation` event with `state` `paused` or `resumed`: the account's
+ * moderation was paused (the Free plan's moderation minutes or free allowance
+ * are used up, or the sign-up is under review), or it resumed. Raised for each
+ * moderated video track of the room (not a flagged one), yours included.
+ * While paused no video is analysed: with fail mode `open` it keeps flowing,
+ * with `closed` the server withholds it. The SDK shows no blur and no
+ * placeholder. What to do with unanalysed video (hold it back from public
+ * view, show a notice, let it play) is the application's choice.
+ */
+export interface ModerationPauseEvent {
+  readonly participant: LocalParticipant | RemoteParticipant;
+  readonly publication: LocalTrackPublication | RemoteTrackPublication;
+  readonly state: 'paused' | 'resumed';
+  /**
+   * On `paused`: `"quota"` or `"review"` (as {@link ModerationPause.reason});
+   * treat unknown values as opaque. `undefined` on `resumed`.
+   */
+  readonly reason?: string;
+  /** On `paused`: when moderation resumes by itself, when known. */
+  readonly resumesAt?: Date;
+  /** Only on `flagged` / `clear`. */
+  readonly category?: undefined;
+  /** Only on `flagged` / `clear`. */
+  readonly action?: undefined;
+  /** Incident id, when the server sent one. */
   readonly incidentId?: string;
 }
 
@@ -949,7 +1055,9 @@ export interface ModerationStatusEvent {
 
 /**
  * Payload of `trackModerationStatus`: one video track stopped being
- * analysed, or is analysed again, while moderation as a whole is available.
+ * analysed, or is analysed again, while moderation as a whole is available,
+ * or a change of the project's settings made it moderated or no longer
+ * moderated (`off`).
  *
  * While `moderation` is `unavailable` and `failMode` is `closed`, the server
  * does not forward the track, and the SDK blacks out the elements attached to
@@ -958,8 +1066,12 @@ export interface ModerationStatusEvent {
 export interface TrackModerationStatusEvent {
   readonly participant: LocalParticipant | RemoteParticipant;
   readonly publication: LocalTrackPublication | RemoteTrackPublication;
-  /** The track's new {@link TrackPublication.moderation}. */
-  readonly moderation: 'unavailable' | 'clear' | 'flagged';
+  /**
+   * The track's new {@link TrackPublication.moderation}. `off`: a change of
+   * the project's settings means the track is no longer moderated; the SDK
+   * lifts any blur or placeholder it had.
+   */
+  readonly moderation: 'unavailable' | 'clear' | 'flagged' | 'off';
   /**
    * With `unavailable`: why the track is not analysed. `"project_concurrency"`,
    * `"node_concurrency"`, `"remote_not_allowed"`, `"region_none"`,
@@ -1108,6 +1220,12 @@ export interface RoomMessageEvent {
  */
 export interface MessagesStateEvent {
   readonly state: MessagesState;
+  /**
+   * `true` with `connecting` when the server let go of the connection because
+   * this client did not keep up with what was sent to it: messages addressed
+   * to it were dropped for certain, not only perhaps missed. Absent otherwise.
+   */
+  readonly lost?: true;
 }
 
 /** Event names and their payloads. */
@@ -1142,7 +1260,7 @@ export interface RoomEventMap {
   devicesChanged: DevicesChangedEvent;
   /** The browser refused to start playback of an attached element. Fires once per element. */
   playbackBlocked: PlaybackBlockedEvent;
-  /** A video track was flagged or cleared. */
+  /** A video track was flagged or cleared, or the account's moderation was paused or resumed. */
   moderation: ModerationEvent;
   /** Moderation became unavailable or recovered, or is processed in another region. */
   moderationStatus: ModerationStatusEvent;
@@ -1205,6 +1323,12 @@ export interface EdgeInfo {
   readonly rtcUrl: string;
   /** Endpoint for {@link measureRtt}. */
   readonly pingUrl: string;
+  /**
+   * Location of the edge, e.g. `"nrt"`. Edges of one location share the
+   * network path; the participants of a room take the same one of them.
+   * Absent from older servers.
+   */
+  readonly pop?: string;
 }
 
 /**

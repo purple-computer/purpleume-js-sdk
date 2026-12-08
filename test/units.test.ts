@@ -97,7 +97,7 @@ describe('logger', () => {
 describe('token', () => {
   it('decodes the region and derives the URL', () => {
     const claims = decodeToken(makeToken({ region: 'ams', room: 'lobby', exp: 1_794_704_400 }));
-    expect(claims).toEqual({ region: 'ams', room: 'lobby', expiresAtMs: 1_794_704_400_000 });
+    expect(claims).toEqual({ region: 'ams', room: 'lobby', subject: 'user-42', expiresAtMs: 1_794_704_400_000 });
     expect(regionUrl(claims.region)).toBe('wss://ams.rtc.purpleume.com/rtc?v=1');
     expect(resolveUrl(claims, undefined)).toBe('wss://ams.rtc.purpleume.com/rtc?v=1');
     expect(decodeToken(makeToken({ region: 'sjc2' })).region).toBe('sjc2');

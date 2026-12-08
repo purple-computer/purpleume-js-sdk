@@ -47,6 +47,28 @@ export function classifyClose(code: number): CloseAction {
   }
 }
 
+/**
+ * The close code a `kicked` message announces by its reason (protocol,
+ * `kicked`): the server is done with the participant, so a close that then
+ * arrives with another code (a 1006 when the socket drops before the close
+ * frame) ends the room all the same instead of rejoining. An unknown reason
+ * counts as `kicked` (4000).
+ */
+export function closeCodeForKicked(reason: string | undefined): number {
+  switch (reason) {
+    case 'room_closed':
+      return 4001;
+    case 'replaced':
+      return 4003;
+    case 'account_suspended':
+    case 'free_allowance_exhausted':
+    case 'spending_limit':
+      return 4403;
+    default:
+      return 4000;
+  }
+}
+
 /** The reason to report when the close is retryable but reconnection is disabled or impossible. */
 export function reasonWithoutRetry(action: CloseAction, code: number): DisconnectReason {
   switch (action.kind) {

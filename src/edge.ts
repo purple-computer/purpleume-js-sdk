@@ -10,6 +10,7 @@
  */
 import type { ConnectionInfo, MeasureRttOptions, RegionInfo, RttResult } from './api.js';
 import { DEFAULT_API_URL, listRegions, measureRttWithLoad } from './rtt.js';
+import { rankEdges } from './placement.js';
 import { overrideUrl } from './token.js';
 
 /** Where the SDK may connect, best first. */
@@ -25,6 +26,11 @@ export interface Endpoint {
 export interface ChooseOptions {
   /** URL of the home derived from the token, used when the region list has none. */
   homeUrl: string;
+  /**
+   * The room (the token's `room` claim). The participants of a room take the
+   * same edge of a location; empty or absent: the best scored one.
+   */
+  room?: string;
   apiUrl?: string;
   /** Total time for the lookup and the measurements. Default 1500 ms. */
   budgetMs?: number;
@@ -54,7 +60,13 @@ export const edgeDeps: {
 };
 
 const regionsCache = new Map<string, { at: number; regions: RegionInfo[] }>();
-const decisions = new Map<string, { at: number; endpoints: Endpoint[] }>();
+/** What was measured, kept per region; the room's order is applied on each call. */
+interface Decision {
+  edges: Measured[];
+  cores: Endpoint[];
+  home: Endpoint;
+}
+const decisions = new Map<string, { at: number; decision: Decision }>();
 
 /** Forget cached region lists and decisions (tests). */
 export function resetEdgeCache(): void {
@@ -71,14 +83,28 @@ function norm(u: string): string {
   return wsUrl(u) ?? u;
 }
 
-/** A listed signaling URL in the form the SDK connects to (`wss://.../rtc?v=1`), or `undefined` when unusable. */
-function wsUrl(u: string | undefined): string | undefined {
+/**
+ * A listed signaling URL in the form the SDK connects to (`wss://.../rtc?v=1`),
+ * or `undefined` when unusable. With `secureOnly`, a plain `ws://` / `http://`
+ * one is unusable too: the join carries the token.
+ */
+function wsUrl(u: string | undefined, secureOnly = false): string | undefined {
   if (u === undefined || u === '') return undefined;
   try {
-    return overrideUrl(u);
+    const url = overrideUrl(u);
+    return !secureOnly || url.startsWith('wss://') ? url : undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether the region list fetched from `apiUrl` may only send the SDK to
+ * `wss://` nodes: always, unless the list itself came over plain HTTP (a
+ * local development server).
+ */
+function listWantsSecure(apiUrl: string): boolean {
+  return !apiUrl.trim().toLowerCase().startsWith('http://');
 }
 
 export function connectionInfoOf(e: Endpoint): ConnectionInfo {
@@ -110,12 +136,21 @@ function whenAborted(signal: AbortSignal): Promise<void> {
 interface Candidate {
   endpoint: Endpoint;
   pingUrl: string | undefined;
+  pop?: string | undefined;
 }
 
 interface Measured {
   endpoint: Endpoint;
   score: number;
   load: number;
+  /** Edges: the id and the location, for the room's placement. */
+  id: string;
+  pop?: string | undefined;
+}
+
+/** The endpoints of a decision for `room`, best first, ending with the home. */
+function endpointsOf(d: Decision, room: string): Endpoint[] {
+  return [...rankEdges(d.edges, room).map((m) => m.endpoint), ...d.cores, d.home];
 }
 
 /** A listed core that can take users. */
@@ -148,13 +183,14 @@ function findRegion(regions: RegionInfo[], region: string): RegionInfo | undefin
 export async function chooseEndpoint(region: string, options: ChooseOptions): Promise<Endpoint[]> {
   const apiUrl = (options.apiUrl ?? DEFAULT_API_URL).replace(/\/+$/, '');
   const exclude = options.exclude ?? [];
+  const room = options.room ?? '';
   const key = `${apiUrl} ${region}`;
   const fallback: Endpoint[] = [{ url: options.homeUrl, via: 'home' }];
   if (options.signal?.aborted) return fallback;
 
   if (exclude.length === 0) {
     const hit = decisions.get(key);
-    if (hit && edgeDeps.now() - hit.at < DECISION_TTL_MS) return hit.endpoints;
+    if (hit && edgeDeps.now() - hit.at < DECISION_TTL_MS) return endpointsOf(hit.decision, room);
   }
 
   const budgetMs = options.budgetMs !== undefined && options.budgetMs > 0 ? options.budgetMs : DEFAULT_BUDGET_MS;
@@ -176,22 +212,25 @@ export async function chooseEndpoint(region: string, options: ChooseOptions): Pr
     const info = findRegion(regions, region);
     if (!info) return fallback;
 
-    const home: Endpoint = { url: wsUrl(info.rtcUrl) ?? options.homeUrl, via: 'home' };
+    // A plain node named by a list fetched over https is left out; a plain
+    // URL of the region itself gives way to the one derived from the token.
+    const secure = listWantsSecure(apiUrl);
+    const home: Endpoint = { url: wsUrl(info.rtcUrl, secure) ?? options.homeUrl, via: 'home' };
     const excluded = (url: string): boolean => exclude.some((x) => sameUrl(x, url));
     const seen = new Set<string>([norm(home.url)]);
     const cores: Candidate[] = [];
     for (const c of info.cores ?? []) {
-      const url = wsUrl(c.rtcUrl);
+      const url = wsUrl(c.rtcUrl, secure);
       if (url === undefined || !coreUsable(c.status) || excluded(url) || seen.has(norm(url))) continue;
       seen.add(norm(url));
       cores.push({ endpoint: { url, via: 'core', coreId: c.id }, pingUrl: c.pingUrl });
     }
     const edges: Candidate[] = [];
     for (const e of info.edges) {
-      const url = wsUrl(e.rtcUrl);
+      const url = wsUrl(e.rtcUrl, secure);
       if (url === undefined || excluded(url) || seen.has(norm(url))) continue;
       seen.add(norm(url));
-      edges.push({ endpoint: { url, via: 'edge', edgeId: e.id }, pingUrl: e.pingUrl });
+      edges.push({ endpoint: { url, via: 'edge', edgeId: e.id }, pingUrl: e.pingUrl, pop: e.pop });
     }
     // Nothing to choose between: no need to measure.
     if (edges.length === 0 && cores.length === 0) return [home];
@@ -205,7 +244,13 @@ export async function chooseEndpoint(region: string, options: ChooseOptions): Pr
       try {
         const r = await edgeDeps.measure({ pingUrl: c.pingUrl }, { samples: SAMPLES, timeoutMs: budgetMs, signal: ctrl.signal });
         const load = typeof r.loadPct === 'number' && Number.isFinite(r.loadPct) ? r.loadPct : 0;
-        results[i] = { endpoint: { ...c.endpoint, rttMs: r.rttMs }, score: r.rttMs + LOAD_WEIGHT_MS * load, load };
+        results[i] = {
+          endpoint: { ...c.endpoint, rttMs: r.rttMs },
+          score: r.rttMs + LOAD_WEIGHT_MS * load,
+          load,
+          id: c.endpoint.edgeId ?? c.endpoint.coreId ?? '',
+          pop: c.pop,
+        };
       } catch {
         // A failure excludes the candidate.
       }
@@ -217,17 +262,16 @@ export async function chooseEndpoint(region: string, options: ChooseOptions): Pr
     const ok = results.filter((r): r is Measured => r !== undefined);
     const okEdges = ok.filter((r) => r.endpoint.via === 'edge');
     const usableEdges = okEdges.some((r) => r.load < OVERLOADED_PCT) ? okEdges.filter((r) => r.load < OVERLOADED_PCT) : okEdges;
-    usableEdges.sort((a, b) => a.score - b.score);
     // A core is a cover: ordered by RTT alone, and after every usable edge.
     const okCores = ok.filter((r) => r.endpoint.via === 'core').sort((a, b) => (a.endpoint.rttMs ?? 0) - (b.endpoint.rttMs ?? 0));
-    const endpoints = [...usableEdges, ...okCores].map((r) => r.endpoint);
-    // The region's URL is always the last resort, measured or not.
-    endpoints.push(home);
+    // Edges by location, and inside a location the room's edge first; the
+    // region's URL is always the last resort, measured or not.
+    const decision: Decision = { edges: usableEdges, cores: okCores.map((r) => r.endpoint), home };
     // Only a choice of an edge is remembered: a fall-back to a core or to the
     // region's URL is looked at again on the next connect, so that users go
     // back to the edges as soon as they answer.
-    if (endpoints[0]!.via === 'edge') decisions.set(key, { at: edgeDeps.now(), endpoints });
-    return endpoints;
+    if (usableEdges.length > 0) decisions.set(key, { at: edgeDeps.now(), decision });
+    return endpointsOf(decision, room);
   } finally {
     clearTimeout(timer);
     outer?.removeEventListener('abort', onAbort);

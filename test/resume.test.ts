@@ -124,15 +124,68 @@ describe('own tracks after a resume', () => {
   it('keeps a server mute apart from a mute of the user that the server also holds', async () => {
     const room = await connect();
     const mic = await room.localParticipant.publishMicrophone();
+    const media = f.captures[0]!.track;
     f.server.conn.send({ type: 'trackMuted', participantSid: room.localParticipant.sid, trackSid: mic.sid, muted: true, by: 'server' });
     await flush();
+    // The user muted too while the server muted the track.
+    await room.localParticipant.setMuted(mic, true);
     const seen = record(room, 'trackMuted');
-    // The server lifted its own mute; the publisher's is still in force there.
+    // The server lifted its own mute during the gap; the publisher's is still in force there.
     f.server.ownTracks = [own(mic.sid, 'microphone', { muted: true, mutedBy: 'publisher' })];
     await dropAndResume();
     expect(mic.muted).toBe(true);
+    expect(mic.mutedByServer).toBe(false);
+    expect(mic.mutedByPublisher).toBe(true);
+    expect(media.enabled).toBe(false);
     expect(f.server.conn.of('mute')).toEqual([]);
-    expect(seen).toEqual([]);
+    expect(seen.map(([, e]) => e['muted'])).toEqual([true]);
+  });
+
+  it('says the mute of the user again when the server still mutes the track after a resume', async () => {
+    const room = await connect();
+    const mic = await room.localParticipant.publishMicrophone();
+    const media = f.captures[0]!.track;
+    // Muted by the user while reconnecting, muted by the server during the same gap.
+    f.server.conn.close(1006);
+    await flush();
+    expect(room.state).toBe('reconnecting');
+    await room.localParticipant.setMuted(mic, true);
+    f.server.ownTracks = [own(mic.sid, 'microphone', { muted: true, mutedBy: 'server' })];
+    await vi.advanceTimersByTimeAsync(150);
+    await flush();
+    expect(room.state).toBe('connected');
+    expect(mic.mutedByServer).toBe(true);
+    expect(mic.mutedByPublisher).toBe(true);
+    // The server takes the publisher's mute while it mutes the track: so the lift leaves it muted.
+    expect(f.server.conn.of('mute')).toMatchObject([{ trackSid: mic.sid, muted: true }]);
+    f.server.conn.send({ type: 'trackMuted', participantSid: room.localParticipant.sid, trackSid: mic.sid, muted: true, by: 'server' });
+    await flush();
+    expect(mic.mutedByServer).toBe(false);
+    expect(media.enabled).toBe(false);
+  });
+
+  it('says an unmute the server could not take while it muted the track once it lifts its mute', async () => {
+    const room = await connect();
+    const mic = await room.localParticipant.publishMicrophone();
+    const media = f.captures[0]!.track;
+    await room.localParticipant.setMuted(mic, true);
+    // Unmuted by the user while reconnecting; the server muted the track during the gap.
+    f.server.conn.close(1006);
+    await flush();
+    await room.localParticipant.setMuted(mic, false);
+    f.server.ownTracks = [own(mic.sid, 'microphone', { muted: true, mutedBy: 'server' })];
+    await vi.advanceTimersByTimeAsync(150);
+    await flush();
+    expect(mic.muted).toBe(true);
+    expect(mic.mutedByPublisher).toBe(false);
+    // `mute {muted: false}` would be refused now.
+    expect(f.server.conn.of('mute')).toEqual([]);
+    // The lift states `muted: true`: the server still has our old mute. The user's choice stands.
+    f.server.conn.send({ type: 'trackMuted', participantSid: room.localParticipant.sid, trackSid: mic.sid, muted: true, by: 'server' });
+    await flush();
+    expect(f.server.conn.of('mute')).toMatchObject([{ trackSid: mic.sid, muted: false }]);
+    expect(mic.muted).toBe(false);
+    expect(media.enabled).toBe(true);
   });
 
   it('takes moderation state, action and the per-track fail mode from the entry and covers the local preview', async () => {
@@ -215,6 +268,34 @@ describe('own tracks after a resume', () => {
     expect(cam.moderation).toBe('unavailable');
     expect(self.style.filter).toBe('');
     expect(seen).toEqual([['moderationStatus', { available: false, failMode: 'open' }]]);
+  });
+
+  it('reports a pause and a resume of its own camera that happened during the gap', async () => {
+    f.server.moderation = { enabled: true, available: true, failMode: 'closed', processedIn: 'sjc' };
+    const room = await connect();
+    const cam = await room.localParticipant.publishCamera();
+    const self = cam.track.attach() as unknown as ReturnType<typeof element>;
+    const seen = record(room, 'moderation', 'trackModerationStatus');
+
+    f.server.ownTracks = [own(cam.sid, 'camera', { moderation: 'paused', moderationPause: { reason: 'quota', resumesAt: '2027-01-07T00:00:00Z' } })];
+    await dropAndResume();
+    expect(cam.moderation).toBe('paused');
+    expect(cam.moderationPause).toEqual({ reason: 'quota', resumesAt: new Date('2027-01-07T00:00:00Z') });
+    expect(self.style.filter).toBe('');
+    expect(seen).toEqual([
+      ['moderation', { participant: room.localParticipant, publication: cam, state: 'paused', reason: 'quota', resumesAt: new Date('2027-01-07T00:00:00Z') }],
+    ]);
+
+    // Unchanged on the next resume: no second event.
+    await dropAndResume();
+    expect(seen).toHaveLength(1);
+
+    f.server.ownTracks = [own(cam.sid, 'camera')];
+    await dropAndResume();
+    expect(cam.moderation).toBe('clear');
+    expect(cam.moderationPause).toBeUndefined();
+    expect(seen[1]).toEqual(['moderation', { participant: room.localParticipant, publication: cam, state: 'resumed' }]);
+    expect(seen).toHaveLength(2);
   });
 
   it('keeps the local state when the server predates participant.tracks', async () => {

@@ -4,7 +4,7 @@
  * is in the foreground.
  *
  * This file is the browser implementation. A build for another runtime (the
- * React Native SDK, docs/internal/plans/react-native-sdk.md) replaces this
+ * React Native SDK, @purpleume/react-native) replaces this
  * module as a whole with its own file exporting the same names; nothing else
  * in the SDK touches `navigator`, `document`, `window` or the WebRTC globals
  * for these purposes. (Rendering into `<video>` elements, `track.ts`, and the

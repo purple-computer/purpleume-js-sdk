@@ -1,5 +1,5 @@
 /**
- * Corners of reconnecting (O3 review, Web SDK): local changes while
+ * Corners of reconnecting: local changes while
  * reconnecting, a listener that disconnects in the middle of a rejoin, the
  * reason of a participant found gone, an unexpected reply to an offer, and
  * `token_in_use` on a reconnect.
@@ -56,7 +56,7 @@ const own = (sid: string, source: 'camera' | 'microphone', extra: Msg = {}): Msg
   ...extra,
 });
 
-describe('local changes while reconnecting (O3 W2)', () => {
+describe('local changes while reconnecting', () => {
   it('mutes at once while reconnecting and tells the server on the resumed connection', async () => {
     const room = await connect();
     const mic = await room.localParticipant.publishMicrophone();
@@ -132,7 +132,7 @@ describe('local changes while reconnecting (O3 W2)', () => {
   });
 });
 
-describe('a listener that disconnects during a rejoin (O3 W4)', () => {
+describe('a listener that disconnects during a rejoin', () => {
   it('participantLeft during a fresh rejoin: no new PeerConnection, no timer, no reconnected after disconnected', async () => {
     f.server.participants = [wireParticipant(7, [wireTrack('tr_a')])];
     const room = await connect({ autoSubscribe: false });
@@ -177,7 +177,7 @@ describe('a listener that disconnects during a rejoin (O3 W4)', () => {
   });
 });
 
-describe('participantLeft found on a reconnect (O3 W6)', () => {
+describe('participantLeft found on a reconnect', () => {
   it('carries reason "reconnect" after a resume and after a fresh rejoin', async () => {
     f.server.participants = [wireParticipant(7), wireParticipant(8)];
     const room = await connect({ autoSubscribe: false });
@@ -204,7 +204,7 @@ describe('participantLeft found on a reconnect (O3 W6)', () => {
   });
 });
 
-describe('an unexpected reply to an offer (O3 W9)', () => {
+describe('an unexpected reply to an offer', () => {
   it('fails the new publication at once and rolls the offer back', async () => {
     const room = await connect();
     f.server.intercept = (conn, m) => {
@@ -222,7 +222,7 @@ describe('an unexpected reply to an offer (O3 W9)', () => {
   });
 });
 
-describe('token_in_use on a reconnect (O3 W10)', () => {
+describe('token_in_use on a reconnect', () => {
   it('waits the server\'s retryAfter before the next attempt', async () => {
     const room = await connect();
     f.server.acceptResume = false;
