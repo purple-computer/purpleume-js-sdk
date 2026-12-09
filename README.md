@@ -9,7 +9,7 @@ No runtime dependencies. Ships ESM, CommonJS and TypeScript declarations.
 npm install @purpleume/rtc
 ```
 
-Preview release (`0.1.0-beta.3`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0-beta.4`) during beta testing: the API can still change between preview versions.
 The first published version already supports the region `global`.
 
 ## Minimal example

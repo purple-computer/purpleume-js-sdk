@@ -542,7 +542,12 @@ export interface ScreenOptions {
 export interface PublishTrackOptions {
   /** What the track captures. Must be allowed by the token and match the track's kind (`microphone` is audio; `camera` and `screen` are video). */
   source: TrackSource;
-  /** Upper bound for the encoded bitrate, bits per second. Default: chosen by the SDK. */
+  /**
+   * Upper bound for the encoded bitrate of a video track (`camera` or
+   * `screen`), bits per second. Default: chosen by the SDK. Ignored for a
+   * `microphone` track: audio is sent at the bitrate the browser's Opus
+   * encoder chooses.
+   */
   maxBitrate?: number;
   /**
    * Publish a `camera` track as simulcast, like {@link CameraOptions.simulcast}.

@@ -1,6 +1,6 @@
 {
   "name": "@purpleume/rtc",
-  "version": "0.1.0-beta.3",
+  "version": "0.1.0-beta.4",
   "description": "Browser SDK for purpleUMe real-time video rooms with built-in video moderation.",
   "license": "Apache-2.0",
   "author": "Purple Computer, Inc. <support@purpleume.com>",

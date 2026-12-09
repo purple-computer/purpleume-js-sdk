@@ -76,7 +76,7 @@ describe('connect and join', () => {
     expect(join['id']).toBe(1);
     expect(join['token']).toBe(token);
     expect(join['resume']).toBeUndefined();
-    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.3', platform: 'chrome/142' });
+    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.4', platform: 'chrome/142' });
 
     expect(room.state).toBe('connected');
     expect(room.name).toBe('standup');
