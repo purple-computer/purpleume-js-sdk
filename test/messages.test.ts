@@ -325,3 +325,36 @@ describe('a lost call', () => {
     expect(data()).toHaveLength(2);
   });
 });
+
+describe('sending while the connection is first opened (#234)', () => {
+  it('waits for ready instead of failing', async () => {
+    ready = undefined; // the server answers hello later
+    const room = await connect();
+    expect(room.messagesState).toBe('connecting');
+    const sent = room.sendMessage('hello early');
+    await flush();
+    expect(data()[0]!.last('message')).toBeUndefined();
+    data()[0]!.send({ type: 'ready', canSend: true, pingIntervalMs: 25_000 });
+    await flush();
+    const m = data()[0]!.last('message')!;
+    expect(m).toMatchObject({ payload: 'hello early' });
+    data()[0]!.send({ type: 'ack', replyTo: m['id'], recipients: 1 });
+    expect(await sent).toEqual({ recipients: 1 });
+  });
+
+  it('gives up after 10 s', async () => {
+    ready = undefined;
+    const room = await connect();
+    const waiting = failure(room.sendMessage('x'));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await waiting).toBe('not_connected');
+  });
+
+  it('fails when the call ends meanwhile', async () => {
+    ready = undefined;
+    const room = await connect();
+    const waiting = failure(room.sendMessage('x'));
+    await room.disconnect();
+    expect(await waiting).toBe('not_connected');
+  });
+});

@@ -190,6 +190,26 @@ interface Kept {
  * the node could not be reached, or said it is unavailable (protocol
  * section 6: going away, restarting, overloaded, draining, at capacity).
  */
+/**
+ * The text of the error for a WebSocket that did not open. The browser gives
+ * no reason (close code 1006 whatever happened), so the text names the host
+ * and the usual cause: on a network that passes plain HTTPS, a proxy, a
+ * firewall or a VPN can still stop WebSocket connections.
+ */
+function unreachableMessage(url: string): string {
+  let host = '';
+  try {
+    host = new URL(url).host;
+  } catch {
+    // The short text is enough.
+  }
+  return (
+    'the server could not be reached' +
+    (host !== '' ? `: no WebSocket connection to ${host}` : '') +
+    '. A proxy, a firewall or a VPN may be blocking it; test the network at https://purpleume.com/network-test/'
+  );
+}
+
 function nodeUnavailable(f: JoinFailure): boolean {
   const c = f.closeCode;
   // `token_in_use` (4503): the session of this token is still connected
@@ -732,7 +752,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       try {
         await signal.open(OPEN_TIMEOUT_MS);
       } catch (e) {
-        throw this.joinFailure(e, 'the server could not be reached');
+        throw this.joinFailure(e, unreachableMessage(this.url));
       }
       this.log.debug(resume ? 'joining (resume)' : 'joining', { url: this.url });
       let reply: ServerMessage;

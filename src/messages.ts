@@ -13,6 +13,8 @@ import type { Logger } from './logger.js';
 
 const HELLO_TIMEOUT_MS = 10_000;
 const ACK_TIMEOUT_MS = 10_000;
+/** How long a send waits for a connection that is being opened (#234). */
+const OPEN_WAIT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 5_000;
 const FIRST_DELAY_MS = 500;
 const MAX_DELAY_MS = 30_000;
@@ -98,6 +100,10 @@ export class MessageConnection {
   private paused = false;
   private stopped = false;
   private readonly pending = new Map<number, Pending>();
+  /** Sends that wait for the connection being opened (#234). */
+  private readonly opening = new Set<(open: boolean) => void>();
+  /** The connection of this session has been open once. */
+  private opened = false;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private helloTimer: ReturnType<typeof setTimeout> | undefined;
   private probeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -135,12 +141,14 @@ export class MessageConnection {
     }
     this.drop(1000);
     this.attempt = 0;
+    this.opened = false;
     this.connect();
   }
 
   /** The call lost its connection. An open socket is kept: it may outlive that. */
   pause(): void {
     this.paused = true;
+    this.settleOpening(false);
     if (this.retryTimer !== undefined) clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
   }
@@ -150,6 +158,7 @@ export class MessageConnection {
     this.stopped = true;
     this.drop(1000);
     this._state = 'off';
+    this.settleOpening(false);
   }
 
   /** Find out now whether the socket is still there. */
@@ -173,6 +182,21 @@ export class MessageConnection {
       const list = typeof to === 'string' ? [to] : to;
       if (list !== undefined && (!Array.isArray(list) || list.length < 1 || list.length > MAX_TO || !list.every((s) => typeof s === 'string'))) {
         return invalid(`"to" names 1 to ${MAX_TO} identities`);
+      }
+      if (this._state === 'connecting' && !this.opened && !this.stopped && !this.paused) {
+        // Being opened for the first time in this session (right after
+        // joined): wait for it a moment rather than fail. After a break the
+        // send fails at once, as before (docs/data.md 6). Nothing was sent yet, so this cannot
+        // deliver a message twice.
+        const timer = setTimeout(() => done(false), OPEN_WAIT_MS);
+        const done = (open: boolean): void => {
+          clearTimeout(timer);
+          this.opening.delete(done);
+          if (open) this.send(payload, options).then(resolve, reject);
+          else reject(err('not_connected', 'messages are not connected'));
+        };
+        this.opening.add(done);
+        return;
       }
       if (!this.ws || this._state !== 'open') return reject(err('not_connected', 'messages are not connected'));
       if (!this.canSend) return reject(err('forbidden', 'the token does not allow sending messages', { retryable: false }));
@@ -370,5 +394,11 @@ export class MessageConnection {
     if (this._state === state || this.stopped) return;
     this._state = state;
     this.handlers.state(state, lost);
+    if (state === 'open') this.opened = true;
+    if (state !== 'connecting') this.settleOpening(state === 'open');
+  }
+
+  private settleOpening(open: boolean): void {
+    for (const done of [...this.opening]) done(open);
   }
 }
