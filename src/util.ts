@@ -38,12 +38,15 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Reject with `timeout` when `promise` has not settled after `ms`. */
-export function withTimeout<T>(promise: Promise<T>, ms: number, what: string, onTimeout?: () => void): Promise<T> {
+/**
+ * Reject with `timeout` when `promise` has not settled after `ms`. A string
+ * `onTimeout` returns is added to the message, to say where things stood.
+ */
+export function withTimeout<T>(promise: Promise<T>, ms: number, what: string, onTimeout?: () => string | void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      onTimeout?.();
-      reject(err('timeout', `${what} timed out after ${ms} ms`));
+      const detail = onTimeout?.();
+      reject(err('timeout', `${what} timed out after ${ms} ms${detail ? ` (${detail})` : ''}`));
     }, ms);
     promise.then(
       (v) => {
@@ -59,3 +62,8 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, what: string, on
 }
 
 export const noop = (): void => undefined;
+
+/** A duration for a message: `12.3 s`. */
+export function seconds(ms: number): string {
+  return `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
+}

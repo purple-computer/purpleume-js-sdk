@@ -76,7 +76,7 @@ describe('connect and join', () => {
     expect(join['id']).toBe(1);
     expect(join['token']).toBe(token);
     expect(join['resume']).toBeUndefined();
-    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.5', platform: 'chrome/142' });
+    expect(join['client']).toEqual({ sdk: 'js', version: '0.1.0-beta.6', platform: 'chrome/142' });
 
     expect(room.state).toBe('connected');
     expect(room.name).toBe('standup');
@@ -393,6 +393,18 @@ describe('publishing', () => {
     expect(await code(room.localParticipant.publishMicrophone())).toBe('limit_exceeded');
     expect(names(limits)).toEqual(['limitExceeded']);
     expect(limits[0]![1]['limit']).toBe('publish_tracks');
+  });
+
+  it('says in the timeout message where the publish stood', async () => {
+    const room = await connect();
+    // The server takes the offer and never answers.
+    f.server.intercept = (_conn, m) => m['type'] === 'offer';
+    const p = room.localParticipant.publishCamera().catch((x: unknown) => x);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const e = (await p) as PurpleumeError;
+    expect(e.code).toBe('timeout');
+    expect(e.message).toMatch(/^publish timed out after 15000 ms \(camera in an offer sent 15\.0 s ago; .+\)$/);
+    expect(f.captures[0]!.track.stopped).toBe(true);
   });
 
   it('checks grants, state and arguments before capturing', async () => {

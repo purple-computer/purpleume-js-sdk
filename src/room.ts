@@ -91,7 +91,7 @@ import {
   type TrackHost,
   type TrackPublicationImpl,
 } from './track.js';
-import { deferred, noop, sleep, withTimeout, type Deferred } from './util.js';
+import { deferred, noop, seconds, sleep, withTimeout, type Deferred } from './util.js';
 import { SDK_VERSION } from './version.js';
 
 /** How long `publish*` and `subscribe` wait for the server before rejecting with `timeout`. */
@@ -159,6 +159,8 @@ interface PubSlot extends SendSpec {
   /** Elements to hand to the next Track object after a rejoin. */
   carry: HTMLMediaElement[];
   onEnded: (() => void) | undefined;
+  /** When an offer first carried this track (`Date.now()`), for the timeout message. */
+  offeredAt: number | undefined;
 }
 
 /** A remote track the client receives, or asked to receive. */
@@ -463,6 +465,8 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
   private readonly pendingQuality = new Set<number>();
   /** Order of `subscriptions` in the last offer: the server's bandwidth priority. */
   private offeredOrder = '';
+  /** The step of the offer/answer exchange in progress, and since when; see `offerStageNote`. */
+  private offerStage: { stage: string; since: number } = { stage: 'idle', since: 0 };
   /** Tracks that were paused when the session was resumed and that the server has not confirmed yet. */
   private readonly pauseUnconfirmed = new Set<RemoteTrackPublicationImpl>();
   private adaptive: AdaptiveStream<RemoteTrackPublicationImpl> | undefined;
@@ -524,7 +528,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       });
     }
     this.negotiator = new Negotiator(
-      (iceRestart) => this.performOffer(iceRestart),
+      (iceRestart) => this.performOffer(iceRestart).finally(() => this.setOfferStage('idle')),
       () => this._state === 'connected' && !!this.pc && !!this.signal?.isOpen,
     );
   }
@@ -1196,6 +1200,17 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     return pc.addTransceiver(kind, { direction: 'recvonly' });
   }
 
+  private setOfferStage(stage: string): void {
+    this.offerStage = { stage, since: Date.now() };
+  }
+
+  /** Where the offer/answer exchange stands, for a timeout message. */
+  private offerStageNote(now: number): string {
+    const { stage, since } = this.offerStage;
+    if (stage === 'idle') return this.signal?.isOpen ? 'no offer in progress' : 'no offer in progress, signaling not connected';
+    return `${stage} for ${seconds(now - since)}`;
+  }
+
   private deactivate(t: RTCRtpTransceiver, role: 'send' | 'recv', kind: TrackKind): void {
     try {
       // Never stop(): a stopped section becomes port 0, which the server does not handle.
@@ -1228,6 +1243,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       pubs = this.pubSlots.slice();
       subs = [...this.subSlots.values()];
       released = [...this.releasing.keys()];
+      this.setOfferStage('creating an offer');
       const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : {});
       if (!live()) throw STALE;
       await pc.setLocalDescription(offer);
@@ -1257,6 +1273,9 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
     this.offeredOrder = subscriptions.map((s) => s.mid).join(',');
     this.log.debug('offer', { publications, subscriptions, iceRestart });
 
+    const sent = Date.now();
+    for (const s of pubs) if (s.transceiver.mid !== null) s.offeredAt ??= sent;
+    this.setOfferStage('waiting for the answer');
     let reply: ServerMessage;
     try {
       reply = await signal.request({ type: 'offer', sdp, publications, subscriptions }, OFFER_TIMEOUT_MS);
@@ -1304,6 +1323,7 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       throw reason;
     }
     if (!live()) throw STALE;
+    this.setOfferStage('applying the answer');
     for (const c of this.pendingCandidates.splice(0)) this.addCandidate(pc, c);
 
     const accepted = new Map((answer.publications ?? []).map((p) => [p.mid, p.trackSid]));
@@ -1562,15 +1582,21 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       serverMutedSid: undefined,
       carry: [],
       onEnded: undefined,
+      offeredAt: undefined,
     };
     this.pubSlots.push(slot);
     if (owned) this.watchCapture(slot);
     this.negotiator.request().catch(noop);
     return withTimeout(slot.deferred.promise, OPERATION_TIMEOUT_MS, 'publish', () => {
+      const now = Date.now();
+      const offered = slot.offeredAt === undefined ? 'not in an offer yet' : `in an offer sent ${seconds(now - slot.offeredAt)} ago`;
+      const detail = `${source} ${offered}; ${this.offerStageNote(now)}`;
+      this.log.warn(`publish timed out: ${detail}`);
       if (!slot.publication && this.pubSlots.includes(slot)) {
         this.dropSlot(slot, err('timeout', 'publish timed out'));
         this.negotiator.request().catch(noop);
       }
+      return detail;
     });
   }
 
@@ -1937,11 +1963,14 @@ export class RoomImpl implements SubscriptionHost, PublishHost {
       return Promise.reject(toError(e, 'connection_failed'));
     }
     return withTimeout(promise, OPERATION_TIMEOUT_MS, 'subscribe', () => {
+      const detail = this.offerStageNote(Date.now());
+      this.log.warn(`subscribe timed out: ${detail}`);
       const slot = this.subSlots.get(pub.sid);
       if (slot && !slot.established) {
         this.endSubscription(pub, err('timeout', 'subscribe timed out'));
         this.negotiator.request().catch(noop);
       }
+      return detail;
     });
   }
 
